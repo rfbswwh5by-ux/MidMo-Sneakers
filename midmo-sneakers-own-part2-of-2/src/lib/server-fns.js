@@ -1,0 +1,1460 @@
+import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { requireAccess } from "@/lib/access-middleware";
+import { serviceClient as svc } from "@/lib/entities.server";
+import { staffProfile } from "@/lib/staff";
+import { addDaysISO, todayISO } from "@/lib/format";
+import { HOLDS_STOCK, holdsByVariant } from "@/lib/holds";
+
+const arr = (res) => (Array.isArray(res) ? res : res?.items ?? []);
+const nowISO = () => new Date().toISOString();
+
+function denied(message) {
+  return Object.assign(new Error(message), { status: 403 });
+}
+
+function requireTeam(user) {
+  if (!user) throw denied("You need to sign in.");
+  const profile = staffProfile(user);
+  if (!profile.active) throw denied("This account has been deactivated.");
+  if (user.role !== "admin") throw denied("This account does not have management access.");
+  return profile;
+}
+
+async function logActivity(client, user, action, entity, recordId, details) {
+  try {
+    await client.entities.ActivityLog.create({
+      user_id: user?.id ?? "",
+      user_name: user?.full_name || user?.email || "Unknown",
+      action,
+      entity: entity ?? "",
+      record_id: recordId ?? "",
+      details: details ?? "",
+    });
+  } catch {
+    // An audit write must never block the business operation it describes.
+  }
+}
+
+async function getSettings(client) {
+  const page = await client.entities.Settings.list({ sort: "-created_date", limit: 1 });
+  return arr(page)[0] ?? null;
+}
+
+// Reserved stock is never stored. It is read live from the meetups that still
+// hold their items, which is the only thing that can make a size reserved.
+async function loadHolds(client, excludeMeetupId) {
+  const meetups = arr(
+    await client.entities.Meetup.filter({ status: { $in: HOLDS_STOCK } }, { limit: 1000 }),
+  );
+  return holdsByVariant(excludeMeetupId ? meetups.filter((m) => m.id !== excludeMeetupId) : meetups);
+}
+
+async function recomputeProduct(client, productId, holds) {
+  const held = holds ?? (await loadHolds(client));
+  const variants = arr(await client.entities.ProductVariant.filter({ product_id: productId }, { limit: 500 }));
+  const onHand = variants.reduce((s, v) => s + (Number(v.quantity) || 0), 0);
+  const reserved = variants.reduce((s, v) => s + (held.get(v.id) || 0), 0);
+  const availability = onHand - reserved > 0 ? "available" : reserved > 0 ? "reserved" : "sold";
+  const product = await client.entities.Product.get(productId);
+  if (product.availability !== availability) {
+    await client.entities.Product.update(productId, { availability });
+  }
+  return availability;
+}
+
+export const getDashboard = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const [settings, products, variants, sales, meetups] = await Promise.all([
+      getSettings(client),
+      client.entities.Product.list({ limit: 2000 }),
+      client.entities.ProductVariant.list({ limit: 5000 }),
+      client.entities.Sale.list({ sort: "-sale_date", limit: 1000 }),
+      client.entities.Meetup.filter({ status: { $in: HOLDS_STOCK } }, { limit: 1000 }),
+    ]);
+
+    const productList = arr(products);
+    const variantList = arr(variants);
+    const held = holdsByVariant(arr(meetups));
+    const saleList = arr(sales).filter((s) => s.status !== "reversed");
+    const byId = new Map(productList.map((p) => [p.id, p]));
+    const defaultThreshold = Number(settings?.low_stock_threshold ?? 1);
+    const today = todayISO();
+    const cutoff = new Date(Date.parse(`${today}T12:00:00Z`) - 29 * 86400000).toISOString().slice(0, 10);
+
+    let unitsOnHand = 0;
+    let availableUnits = 0;
+    let inventoryValue = 0;
+    let retailValue = 0;
+    for (const variant of variantList) {
+      const quantity = Number(variant.quantity) || 0;
+      const product = byId.get(variant.product_id);
+      unitsOnHand += quantity;
+      availableUnits += Math.max(0, quantity - (held.get(variant.id) || 0));
+      if (product) {
+        inventoryValue += quantity * (Number(product.cost) || 0);
+        retailValue += quantity * (Number(product.price) || 0);
+      }
+    }
+
+    const lowStock = variantList
+      .map((variant) => {
+        const product = byId.get(variant.product_id);
+        const limit = Number(product?.low_stock_threshold ?? defaultThreshold);
+        const available = Math.max(0, (Number(variant.quantity) || 0) - (held.get(variant.id) || 0));
+        return { variant, product, available, limit };
+      })
+      .filter((row) => row.product && row.available <= row.limit)
+      .sort((a, b) => a.available - b.available)
+      .slice(0, 6)
+      .map((row) => ({
+        id: row.variant.id,
+        product_id: row.product.id,
+        name: row.product.name,
+        brand: row.product.brand,
+        size: row.variant.size,
+        available: row.available,
+      }));
+
+    const total = (rows) => rows.reduce((sum, s) => sum + (Number(s.sale_price) || 0) * (Number(s.quantity) || 0), 0);
+    const profit = (rows) => rows.reduce((sum, s) => sum + (Number(s.gross_profit) || 0), 0);
+    const inRange = saleList.filter((s) => s.sale_date && s.sale_date >= cutoff && s.sale_date <= today);
+    const todays = saleList.filter((s) => s.sale_date === today);
+
+    const styles = new Set(
+      productList.map((p) => `${String(p.name || "").trim().toLowerCase()}|${String(p.brand || "").trim().toLowerCase()}`),
+    );
+
+    // What is still ahead today, for the Overview prep summary.
+    const openToday = arr(meetups).filter((meetup) => meetup.date === today && !meetup.sale_order_id);
+    const nextToday =
+      [...openToday].sort((a, b) => (a.time || "99:99").localeCompare(b.time || "99:99"))[0] || null;
+    const todayUnits = openToday.reduce(
+      (sum, meetup) =>
+        sum + (meetup.items ?? []).reduce((lineSum, item) => lineSum + (Number(item.quantity) || 1), 0),
+      0,
+    );
+
+    return {
+      styleCount: styles.size,
+      todayMeetups: {
+        count: openToday.length,
+        units: todayUnits,
+        next: nextToday
+          ? { id: nextToday.id, customer_name: nextToday.customer_name, time: nextToday.time || "" }
+          : null,
+      },
+      productCount: productList.length,
+      unitsOnHand,
+      availableUnits,
+      reservedUnits: unitsOnHand - availableUnits,
+      inventoryValue,
+      retailValue,
+      revenue30: total(inRange),
+      profit30: profit(inRange),
+      saleCount30: inRange.length,
+      todayRevenue: total(todays),
+      todayProfit: profit(todays),
+      todayCount: todays.length,
+      lowStock,
+      recentSales: saleList.slice(0, 5).map((sale) => ({
+        id: sale.id,
+        product_name: sale.product_name,
+        size: sale.size,
+        total: (Number(sale.sale_price) || 0) * (Number(sale.quantity) || 0),
+        sale_date: sale.sale_date,
+      })),
+    };
+  });
+
+export const recordOrder = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      items: z
+        .array(
+          z.object({
+            product_id: z.string(),
+            variant_id: z.string(),
+            quantity: z.coerce.number().int().min(1).max(1000),
+            sale_price: z.coerce.number().min(0),
+          }),
+        )
+        .min(1)
+        .max(40),
+      payment_method: z.string().optional(),
+      payment_status: z.string().optional(),
+      customer_name: z.string().optional(),
+      notes: z.string().optional(),
+      sale_date: z.string().optional(),
+      meetup: z
+        .object({
+          id: z.string().optional(),
+          location: z.string().optional(),
+          time: z.string().optional(),
+        })
+        .optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+
+    const linked = data.meetup?.id
+      ? await client.entities.Meetup.get(data.meetup.id).catch(() => null)
+      : null;
+    if (linked?.sale_order_id) throw new Error("This meetup already has a sale recorded.");
+
+    // The linked meetup's own hold counts as sellable here: this sale releases it.
+    const held = await loadHolds(client, linked?.id);
+
+    // The same size can appear twice on an order; merge so stock only moves once.
+    const merged = new Map();
+    for (const item of data.items) {
+      const current = merged.get(item.variant_id);
+      if (current) current.quantity += item.quantity;
+      else merged.set(item.variant_id, { ...item });
+    }
+
+    const lines = [];
+    for (const item of merged.values()) {
+      const variant = await client.entities.ProductVariant.get(item.variant_id).catch(() => null);
+      if (!variant || variant.product_id !== item.product_id) {
+        throw new Error("One of those sizes is no longer in this product.");
+      }
+      const product = await client.entities.Product.get(item.product_id);
+      const free = (Number(variant.quantity) || 0) - (held.get(variant.id) || 0);
+      if (free < item.quantity) {
+        throw new Error(`Only ${Math.max(0, free)} left in ${product.name} size ${variant.size}.`);
+      }
+      lines.push({ item, variant, product });
+    }
+
+    const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    // A sale tied to a meetup is money taken today, whatever day the meetup was
+    // booked for, so it lands in tonight's settle-up and today's reports.
+    const atMeetup = Boolean(linked || data.meetup);
+    const saleDate = atMeetup ? todayISO() : data.sale_date || todayISO();
+    const recordedBy = context.user.full_name || context.user.email;
+    const isPaid = (data.payment_status || "Paid") === "Paid";
+    const created = [];
+
+    for (const { item, variant, product } of lines) {
+      const onHand = Number(variant.quantity) || 0;
+      const nextQty = onHand - item.quantity;
+      await client.entities.ProductVariant.updateMany(
+        { id: variant.id, quantity: onHand },
+        { $set: { quantity: nextQty, sold: (Number(variant.sold) || 0) + item.quantity } },
+      );
+      const check = await client.entities.ProductVariant.get(variant.id);
+      if (Number(check.quantity) !== nextQty) {
+        throw new Error("Someone else just updated this item. Refresh and try again.");
+      }
+
+      const cost = Number(product.cost) || 0;
+      const sale = await client.entities.Sale.create({
+        order_id: orderId,
+        product_id: product.id,
+        product_name: product.name,
+        variant_id: variant.id,
+        size: String(variant.size),
+        customer_id: "",
+        customer_name: data.customer_name || "",
+        quantity: item.quantity,
+        sale_price: Number(item.sale_price),
+        cost_at_sale: cost,
+        gross_profit: (Number(item.sale_price) - cost) * item.quantity,
+        payment_method: data.payment_method || "Cash",
+        payment_status: data.payment_status || "Paid",
+        sale_date: saleDate,
+        recorded_by: recordedBy,
+        recorded_by_id: context.user.id,
+        notes: data.notes || "",
+        meetup_id: linked?.id || "",
+        meetup_location: linked?.location || data.meetup?.location || "",
+        meetup_time: linked?.time || data.meetup?.time || "",
+        status: "completed",
+      });
+      created.push({ ...sale, color: variant.color || product.color || "" });
+    }
+
+    await logActivity(
+      client,
+      context.user,
+      "Sale recorded",
+      "Sale",
+      orderId,
+      `${created.length} item${created.length === 1 ? "" : "s"} · ${created.map((s) => `${s.product_name} ${s.size}`).join(", ")}`,
+    );
+
+    const saleItems = created.map((s) => ({
+      product_id: s.product_id,
+      product_name: s.product_name,
+      variant_id: s.variant_id,
+      size: s.size,
+      color: s.color || "",
+      quantity: s.quantity,
+      price: s.sale_price,
+    }));
+
+    let meetup = null;
+    if (linked) {
+      meetup = await client.entities.Meetup.update(linked.id, {
+        status: "Completed",
+        payment_status: isPaid ? "Paid" : "Unpaid",
+        payment_method: data.payment_method || linked.payment_method || "Cash",
+        date: saleDate,
+        sale_order_id: orderId,
+        items: saleItems,
+      }).catch(() => null);
+    } else if (data.meetup) {
+      meetup = await client.entities.Meetup.create({
+        customer_name: data.customer_name || "Walk-in",
+        customer_phone: "",
+        items: saleItems,
+        location: data.meetup.location || "",
+        date: saleDate,
+        time: data.meetup.time || "",
+        notes: data.notes || "",
+        status: "Completed",
+        payment_status: isPaid ? "Paid" : "Unpaid",
+        payment_method: data.payment_method || "Cash",
+        sale_order_id: orderId,
+      });
+      await client.entities.Sale.updateMany(
+        { order_id: orderId },
+        { $set: { meetup_id: meetup.id, meetup_location: meetup.location || "", meetup_time: meetup.time || "" } },
+      );
+    }
+
+    // Availability is derived from the holds that are still open now.
+    const holdsAfter = await loadHolds(client);
+    for (const productId of new Set(created.map((s) => s.product_id))) {
+      await recomputeProduct(client, productId, holdsAfter);
+    }
+
+    return {
+      order_id: orderId,
+      sales: created,
+      meetup,
+      count: created.length,
+      total: created.reduce((sum, s) => sum + (Number(s.sale_price) || 0) * (Number(s.quantity) || 0), 0),
+    };
+  });
+
+async function reverseOne(client, sale, reason, user) {
+  const variant = await client.entities.ProductVariant.get(sale.variant_id).catch(() => null);
+  if (variant) {
+    await client.entities.ProductVariant.update(variant.id, {
+      quantity: (Number(variant.quantity) || 0) + Number(sale.quantity),
+      sold: Math.max(0, (Number(variant.sold) || 0) - Number(sale.quantity)),
+    });
+    await recomputeProduct(client, sale.product_id);
+  }
+  return client.entities.Sale.update(sale.id, {
+    status: "reversed",
+    reversal_reason: reason,
+    reversed_by: user.full_name || user.email,
+    reversed_date: nowISO(),
+  });
+}
+
+// A reversed sale means the linked meetup is no longer paid for, and a fully
+// reversed order frees the meetup so it can be recorded again.
+async function syncMeetupAfterReversal(client, orderId, meetupAction) {
+  const meetups = arr(await client.entities.Meetup.filter({ sale_order_id: orderId }, { limit: 5 }));
+  if (meetups.length === 0) return;
+  const remaining = arr(
+    await client.entities.Sale.filter({ order_id: orderId, status: "completed" }, { limit: 100 }),
+  );
+  const fullyReversed = remaining.length === 0;
+  const reopen = meetupAction !== "cancel";
+
+  for (const meetup of meetups) {
+    // Reopening puts the hold back on its own, because holds are read live from
+    // open meetups. Canceling leaves those pairs free.
+    await client.entities.Meetup.update(meetup.id, {
+      payment_status: "Unpaid",
+      ...(fullyReversed
+        ? { sale_order_id: "", status: reopen ? "Scheduled" : "Canceled" }
+        : {}),
+    });
+  }
+
+  if (fullyReversed) {
+    const holds = await loadHolds(client);
+    const productIds = new Set(
+      meetups.flatMap((meetup) => (meetup.items ?? []).map((item) => item.product_id)),
+    );
+    for (const productId of productIds) {
+      if (productId) await recomputeProduct(client, productId, holds);
+    }
+  }
+}
+
+export const reverseSale = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      sale_id: z.string(),
+      reason: z.string().min(2),
+      meetup_action: z.enum(["cancel", "reopen"]).optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can reverse a sale.");
+    const client = svc;
+    const sale = await client.entities.Sale.get(data.sale_id);
+    if (sale.status === "reversed") throw new Error("This sale has already been reversed.");
+
+    const updated = await reverseOne(client, sale, data.reason, context.user);
+    if (sale.order_id) await syncMeetupAfterReversal(client, sale.order_id, data.meetup_action);
+
+    await logActivity(client, context.user, "Sale reversed", "Sale", sale.id, data.reason);
+    return updated;
+  });
+
+export const reverseOrder = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      order_id: z.string(),
+      reason: z.string().min(2),
+      meetup_action: z.enum(["cancel", "reopen"]).optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can reverse an order.");
+    const client = svc;
+    const sales = arr(await client.entities.Sale.filter({ order_id: data.order_id }, { limit: 100 }));
+    const active = sales.filter((sale) => sale.status !== "reversed");
+    if (active.length === 0) throw new Error("This order has already been fully reversed.");
+
+    for (const sale of active) {
+      await reverseOne(client, sale, data.reason, context.user);
+    }
+    await syncMeetupAfterReversal(client, data.order_id, data.meetup_action);
+    await logActivity(
+      client,
+      context.user,
+      "Order reversed",
+      "Sale",
+      data.order_id,
+      `${active.length} item${active.length === 1 ? "" : "s"} · ${data.reason}`,
+    );
+    return { reversed: active.length };
+  });
+
+async function restoreSaleStock(client, sale) {
+  const variant = await client.entities.ProductVariant.get(sale.variant_id).catch(() => null);
+  if (!variant) return;
+  await client.entities.ProductVariant.update(variant.id, {
+    quantity: (Number(variant.quantity) || 0) + (Number(sale.quantity) || 0),
+    sold: Math.max(0, (Number(variant.sold) || 0) - (Number(sale.quantity) || 0)),
+  });
+}
+
+// Canceling or deleting a sale puts the stock back and takes the hold off the
+// linked meetup, so nothing stays reserved for a buyer who is no longer buying.
+async function releaseOrder(client, orderId, reason, user, { remove }) {
+  const sales = arr(await client.entities.Sale.filter({ order_id: orderId }, { limit: 100 }));
+  if (sales.length === 0) throw new Error("That order no longer exists.");
+  const active = sales.filter((sale) => sale.status !== "reversed");
+  const productIds = new Set(active.map((sale) => sale.product_id));
+
+  for (const sale of active) {
+    if (remove) await restoreSaleStock(client, sale);
+    else await reverseOne(client, sale, reason, user);
+  }
+
+  if (remove) await client.entities.Sale.deleteMany({ order_id: orderId });
+
+  const meetups = arr(await client.entities.Meetup.filter({ sale_order_id: orderId }, { limit: 5 }));
+  for (const meetup of meetups) {
+    await client.entities.Meetup.update(meetup.id, {
+      status: "Canceled",
+      sale_order_id: "",
+      payment_status: "Unpaid",
+    });
+  }
+
+  const holds = await loadHolds(client);
+  for (const productId of productIds) {
+    if (productId) await recomputeProduct(client, productId, holds);
+  }
+
+  await logActivity(client, user, remove ? "Order deleted" : "Order canceled", "Sale", orderId, reason);
+  return { count: active.length };
+}
+
+export const cancelOrder = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ order_id: z.string(), reason: z.string().max(300).optional() }))
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can cancel a sale.");
+    return releaseOrder(
+      svc,
+      data.order_id,
+      data.reason || "Canceled — hold released",
+      context.user,
+      { remove: false },
+    );
+  });
+
+export const deleteOrder = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ order_id: z.string() }))
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can delete a sale.");
+    return releaseOrder(svc, data.order_id, "Deleted", context.user, { remove: true });
+  });
+
+export const saveProduct = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      id: z.string().optional(),
+      name: z.string().min(1),
+      brand: z.string().min(1),
+      model: z.string().optional(),
+      category: z.string().min(1),
+      description: z.string().optional(),
+      color: z.string().optional(),
+      condition: z.string().optional(),
+      images: z.array(z.string()).optional(),
+      sku: z.string().optional(),
+      cost: z.coerce.number().min(0).optional(),
+      price: z.coerce.number().min(0),
+      min_price: z.coerce.number().min(0).optional(),
+      visibility: z.string().optional(),
+      featured: z.boolean().optional(),
+      supplier: z.string().optional(),
+      internal_notes: z.string().optional(),
+      low_stock_threshold: z.coerce.number().min(0).optional(),
+      variants: z
+        .array(
+          z.object({
+            id: z.string().optional(),
+            size: z.string().min(1),
+            color: z.string().optional(),
+            sku: z.string().optional(),
+            quantity: z.coerce.number().min(0),
+          }),
+        )
+        .min(1),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const { variants, id, ...fields } = data;
+
+    const payload = {
+      ...fields,
+      visibility: fields.visibility || "public",
+      cost: fields.cost ?? 0,
+      images: fields.images ?? [],
+    };
+
+    let product;
+    if (id) {
+      product = await client.entities.Product.update(id, payload);
+    } else {
+      product = await client.entities.Product.create(payload);
+    }
+
+    const existing = id
+      ? arr(await client.entities.ProductVariant.filter({ product_id: id }, { limit: 500 }))
+      : [];
+    const keepIds = new Set();
+
+    for (const variant of variants) {
+      const body = {
+        product_id: product.id,
+        size: String(variant.size),
+        color: variant.color || "",
+        sku: variant.sku || "",
+        quantity: Number(variant.quantity) || 0,
+      };
+      // A size that holds stock again belongs on the restock list.
+      if (body.quantity > 0) body.ignore_low_stock = false;
+      if (variant.id) {
+        const saved = await client.entities.ProductVariant.update(variant.id, body);
+        keepIds.add(saved.id);
+      } else {
+        const saved = await client.entities.ProductVariant.create({ ...body, sold: 0 });
+        keepIds.add(saved.id);
+      }
+    }
+
+    for (const old of existing) {
+      if (!keepIds.has(old.id)) await client.entities.ProductVariant.delete(old.id);
+    }
+
+    const availability = await recomputeProduct(client, product.id);
+    await logActivity(
+      client,
+      context.user,
+      id ? "Product updated" : "Product added",
+      "Product",
+      product.id,
+      `${payload.name} · ${payload.brand}`,
+    );
+    return { ...product, availability };
+  });
+
+export const deleteProduct = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ id: z.string() }))
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can delete products.");
+    const client = svc;
+    const product = await client.entities.Product.get(data.id);
+    const variants = arr(await client.entities.ProductVariant.filter({ product_id: data.id }, { limit: 500 }));
+    for (const v of variants) await client.entities.ProductVariant.delete(v.id);
+    await client.entities.Product.delete(data.id);
+    await logActivity(client, context.user, "Product deleted", "Product", data.id, product?.name ?? "");
+    return { ok: true };
+  });
+
+export const saveMeetup = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      id: z.string().optional(),
+      customer_name: z.string().min(1),
+      customer_phone: z.string().optional(),
+      items: z
+        .array(
+          z.object({
+            product_id: z.string(),
+            variant_id: z.string(),
+            product_name: z.string().optional(),
+            size: z.string().optional(),
+            color: z.string().optional(),
+            quantity: z.coerce.number().int().min(1).max(100).optional(),
+            price: z.coerce.number().optional(),
+          }),
+        )
+        .min(1, "Add at least one item to this meetup."),
+      location: z.string().optional(),
+      date: z.string().min(1),
+      time: z.string().optional(),
+      notes: z.string().optional(),
+      status: z.string().optional(),
+      payment_method: z.string().optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+
+    const previous = data.id ? await client.entities.Meetup.get(data.id).catch(() => null) : null;
+    if (previous?.sale_order_id) {
+      throw new Error("This meetup already has a sale recorded. Reverse the sale before changing it.");
+    }
+
+    const items = [];
+    const stocks = new Map();
+    for (const item of data.items) {
+      const product = await client.entities.Product.get(item.product_id).catch(() => null);
+      const variant = await client.entities.ProductVariant.get(item.variant_id).catch(() => null);
+      if (variant) {
+        stocks.set(variant.id, {
+          quantity: Number(variant.quantity) || 0,
+          size: String(variant.size),
+          name: product?.name || item.product_name || "that item",
+        });
+      }
+      items.push({
+        product_id: item.product_id,
+        product_name: product?.name || item.product_name || "",
+        variant_id: item.variant_id,
+        size: variant ? String(variant.size) : item.size || "",
+        color: variant?.color || product?.color || item.color || "",
+        quantity: Number(item.quantity) || 1,
+        price: Number(item.price ?? product?.price ?? 0),
+      });
+    }
+
+    const status = data.status || previous?.status || "Scheduled";
+
+    // The hold is never stored: it exists only while the meetup is open. Check
+    // the live holds (minus this meetup's own) before promising the stock.
+    if (HOLDS_STOCK.includes(status)) {
+      const held = await loadHolds(client, previous?.id);
+      for (const item of items) {
+        const stock = stocks.get(item.variant_id);
+        if (!stock) continue;
+        const free = stock.quantity - (held.get(item.variant_id) || 0);
+        if (free < item.quantity) {
+          throw new Error(
+            `Only ${Math.max(0, free)} free in ${stock.name} size ${stock.size}. It is already held for another meetup.`,
+          );
+        }
+      }
+    }
+
+    const body = {
+      customer_name: data.customer_name,
+      customer_phone: data.customer_phone || "",
+      items,
+      location: data.location || "",
+      date: data.date,
+      time: data.time || "",
+      notes: data.notes || "",
+      status,
+      payment_method: data.payment_method ?? previous?.payment_method ?? "",
+    };
+
+    const meetup = data.id
+      ? await client.entities.Meetup.update(data.id, body)
+      : await client.entities.Meetup.create({ ...body, payment_status: "Unpaid" });
+
+    await logActivity(
+      client,
+      context.user,
+      data.id ? "Meetup updated" : "Meetup scheduled",
+      "Meetup",
+      meetup.id,
+      `${data.customer_name} · ${data.date}${data.time ? ` ${data.time}` : ""}`,
+    );
+    return meetup;
+  });
+
+export const updateMeetupStatus = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ id: z.string(), status: z.string(), payment_status: z.string().optional() }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const meetup = await client.entities.Meetup.get(data.id);
+    const hasSale = Boolean(meetup.sale_order_id);
+
+    // Reopening a meetup makes its hold live again, so make sure the pairs are
+    // actually free before it starts claiming them.
+    if (!hasSale && HOLDS_STOCK.includes(data.status) && !HOLDS_STOCK.includes(meetup.status)) {
+      const held = await loadHolds(client, meetup.id);
+      for (const item of meetup.items ?? []) {
+        const variant = await client.entities.ProductVariant.get(item.variant_id).catch(() => null);
+        if (!variant) continue;
+        const free = (Number(variant.quantity) || 0) - (held.get(variant.id) || 0);
+        if (free < (Number(item.quantity) || 0)) {
+          throw new Error(
+            `${item.product_name || "That item"} size ${item.size || "—"} is already held for another meetup.`,
+          );
+        }
+      }
+    }
+
+    const patch = { status: data.status };
+    if (data.payment_status) patch.payment_status = data.payment_status;
+    // Finishing a meetup records it as happening today, so a Dec 24 booking
+    // completed on Dec 21 counts in today's numbers.
+    if (data.status === "Completed") patch.date = todayISO();
+
+    const updated = await client.entities.Meetup.update(data.id, patch);
+    await logActivity(client, context.user, `Meetup ${data.status.toLowerCase()}`, "Meetup", meetup.id, meetup.customer_name);
+    return updated;
+  });
+
+export const deleteMeetup = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ id: z.string() }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const meetup = await client.entities.Meetup.get(data.id).catch(() => null);
+    await client.entities.Meetup.delete(data.id);
+    await logActivity(client, context.user, "Meetup deleted", "Meetup", data.id, meetup?.customer_name ?? "");
+    return { ok: true };
+  });
+
+// Moving a meetup only touches its date and time, so the items and their holds
+// stay exactly as they were.
+export const rescheduleMeetup = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ id: z.string(), date: z.string().min(1), time: z.string().optional() }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const meetup = await client.entities.Meetup.get(data.id);
+    if (meetup.sale_order_id) {
+      throw new Error("This meetup already has a sale recorded. Reverse the sale before moving it.");
+    }
+    const updated = await client.entities.Meetup.update(meetup.id, {
+      date: data.date,
+      time: data.time ?? meetup.time ?? "",
+    });
+    await logActivity(
+      client,
+      context.user,
+      "Meetup rescheduled",
+      "Meetup",
+      meetup.id,
+      `${meetup.customer_name} · ${meetup.date} → ${data.date}`,
+    );
+    return updated;
+  });
+
+export const receiveRestock = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ id: z.string() }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const restock = await client.entities.Restock.get(data.id);
+    if (restock.status === "Received") throw new Error("This order was already received.");
+    if (!restock.variant_id) throw new Error("Pick a size for this order before marking it received.");
+
+    const variant = await client.entities.ProductVariant.get(restock.variant_id);
+    await client.entities.ProductVariant.update(variant.id, {
+      quantity: (Number(variant.quantity) || 0) + (Number(restock.quantity) || 0),
+      ignore_low_stock: false,
+    });
+    await recomputeProduct(client, restock.product_id);
+
+    const updated = await client.entities.Restock.update(restock.id, {
+      status: "Received",
+      received_by: context.user.full_name || context.user.email,
+      received_date: todayISO(),
+    });
+    await logActivity(
+      client,
+      context.user,
+      "Restock received",
+      "Restock",
+      restock.id,
+      `${restock.product_name} · size ${restock.size || "—"} · +${restock.quantity}`,
+    );
+    return updated;
+  });
+
+export const receiveDelivery = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      entries: z
+        .array(
+          z.object({
+            product_id: z.string(),
+            variant_id: z.string(),
+            quantity: z.coerce.number().int().min(1).max(1000),
+          }),
+        )
+        .min(1)
+        .max(200),
+      costs: z
+        .array(z.object({ product_id: z.string(), cost: z.coerce.number().min(0) }))
+        .max(100)
+        .optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const productIds = [...new Set(data.entries.map((entry) => entry.product_id))];
+
+    const products = arr(
+      await client.entities.Product.filter({ id: { $in: productIds } }, { limit: 100 }),
+    );
+    const productById = new Map(products.map((product) => [product.id, product]));
+    const variants = arr(
+      await client.entities.ProductVariant.filter({ product_id: { $in: productIds } }, { limit: 1000 }),
+    );
+    const variantById = new Map(variants.map((variant) => [variant.id, variant]));
+
+    const updates = [];
+    const restocks = [];
+    let added = 0;
+
+    for (const entry of data.entries) {
+      const variant = variantById.get(entry.variant_id);
+      if (!variant || variant.product_id !== entry.product_id) continue;
+      const product = productById.get(variant.product_id);
+      const before = Number(variant.quantity) || 0;
+      const after = before + entry.quantity;
+      const cost = Number(product?.cost) || 0;
+      added += entry.quantity;
+      updates.push({ id: variant.id, quantity: after, ignore_low_stock: false });
+      restocks.push({
+        product_id: variant.product_id,
+        product_name: product?.name || "",
+        variant_id: variant.id,
+        size: String(variant.size),
+        supplier: product?.supplier || "",
+        quantity: entry.quantity,
+        cost_per_unit: cost,
+        total_cost: cost * entry.quantity,
+        order_date: todayISO(),
+        status: "Received",
+        received_by: context.user.full_name || context.user.email,
+        received_date: todayISO(),
+        notes: `Delivery: ${before} → ${after}`,
+      });
+    }
+
+    if (updates.length === 0) throw new Error("None of those sizes are in inventory anymore.");
+
+    await client.entities.ProductVariant.bulkUpdate(updates);
+    await client.entities.Restock.bulkCreate(restocks);
+
+    const costChanges = (data.costs ?? []).filter((entry) => productById.has(entry.product_id));
+    if (costChanges.length > 0) {
+      await client.entities.Product.bulkUpdate(
+        costChanges.map((entry) => ({ id: entry.product_id, cost: entry.cost })),
+      );
+    }
+
+    const holds = await loadHolds(client);
+    for (const productId of productIds) {
+      await recomputeProduct(client, productId, holds);
+    }
+
+    await logActivity(
+      client,
+      context.user,
+      "Delivery received",
+      "Restock",
+      "",
+      `${added} units across ${updates.length} sizes`,
+    );
+    return { added, items: updates.length };
+  });
+
+export const importInventory = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      rows: z
+        .array(
+          z.object({
+            name: z.string().min(1),
+            brand: z.string().min(1),
+            category: z.string().optional(),
+            model: z.string().optional(),
+            size: z.string().min(1),
+            quantity: z.coerce.number().min(0),
+            cost: z.coerce.number().min(0).optional(),
+            price: z.coerce.number().min(0),
+            sku: z.string().optional(),
+            color: z.string().optional(),
+            condition: z.string().optional(),
+            description: z.string().optional(),
+            visibility: z.string().optional(),
+          }),
+        )
+        .min(1)
+        .max(500),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    let created = 0;
+
+    for (const row of data.rows) {
+      const product = await client.entities.Product.create({
+        name: row.name,
+        brand: row.brand,
+        category: row.category || "Sneakers",
+        model: row.model || "",
+        color: row.color || "",
+        condition: row.condition || "",
+        description: row.description || "",
+        sku: row.sku || "",
+        cost: row.cost ?? 0,
+        price: row.price,
+        visibility: row.visibility === "hidden" ? "hidden" : "public",
+        images: [],
+        availability: row.quantity > 0 ? "available" : "sold",
+      });
+      await client.entities.ProductVariant.create({
+        product_id: product.id,
+        size: String(row.size),
+        color: row.color || "",
+        sku: row.sku || "",
+        quantity: row.quantity,
+        sold: 0,
+      });
+      await recomputeProduct(client, product.id);
+      created += 1;
+    }
+
+    await logActivity(client, context.user, "Inventory imported", "Product", "", `${created} products imported`);
+    return { created };
+  });
+
+export const getReports = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ from: z.string().optional(), to: z.string().optional() }))
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.canViewFinancials) throw denied("You do not have access to financial reports.");
+    const client = svc;
+    const query = { status: "completed" };
+    if (data.from || data.to) {
+      query.sale_date = {};
+      if (data.from) query.sale_date.$gte = data.from;
+      if (data.to) query.sale_date.$lte = data.to;
+    } else {
+      // All Time never counts a sale dated in the future.
+      query.sale_date = { $lte: todayISO() };
+    }
+    const sales = arr(
+      await client.entities.Sale.filter(query, { sort: "-sale_date", limit: 2000 }),
+    );
+
+    const revenue = sales.reduce((s, x) => s + (Number(x.sale_price) || 0) * (Number(x.quantity) || 0), 0);
+    const cogs = sales.reduce((s, x) => s + (Number(x.cost_at_sale) || 0) * (Number(x.quantity) || 0), 0);
+    const units = sales.reduce((s, x) => s + (Number(x.quantity) || 0), 0);
+
+    const byProduct = new Map();
+    const byMember = new Map();
+    for (const sale of sales) {
+      const key = sale.product_name || "Unknown";
+      const current = byProduct.get(key) ?? { name: key, units: 0, revenue: 0 };
+      current.units += Number(sale.quantity) || 0;
+      current.revenue += (Number(sale.sale_price) || 0) * (Number(sale.quantity) || 0);
+      byProduct.set(key, current);
+
+      const member = sale.recorded_by || "Unknown";
+      const m = byMember.get(member) ?? { name: member, sales: 0, revenue: 0 };
+      m.sales += 1;
+      m.revenue += (Number(sale.sale_price) || 0) * (Number(sale.quantity) || 0);
+      byMember.set(member, m);
+    }
+
+    const byDay = new Map();
+    for (const sale of sales) {
+      const day = sale.sale_date || "unknown";
+      const current = byDay.get(day) ?? { date: day, revenue: 0, profit: 0, units: 0 };
+      current.revenue += (Number(sale.sale_price) || 0) * (Number(sale.quantity) || 0);
+      current.profit += Number(sale.gross_profit) || 0;
+      current.units += Number(sale.quantity) || 0;
+      byDay.set(day, current);
+    }
+
+    const orderCount = new Set(sales.map((sale) => sale.order_id || sale.id)).size;
+
+    return {
+      revenue,
+      cogs,
+      grossProfit: revenue - cogs,
+      saleCount: sales.length,
+      orderCount,
+      units,
+      averageOrder: orderCount ? revenue / orderCount : 0,
+      bestSellers: [...byProduct.values()].sort((a, b) => b.units - a.units).slice(0, 6),
+      byMember: [...byMember.values()].sort((a, b) => b.revenue - a.revenue),
+      daily: [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date)),
+      sales: sales.slice(0, 50),
+    };
+  });
+
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Who you're about to meet: past orders, the size they usually take, and whether
+// they have stood you up before.
+export const getBuyerHistory = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .validator(z.object({ name: z.string().min(2).max(80) }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    // Prefix match, so typing "Jor" already finds "Jordan B." without lumping
+    // together every buyer whose name happens to contain those letters.
+    const term = `^${escapeRegex(data.name.trim())}`;
+    const [sales, meetups] = await Promise.all([
+      client.entities.Sale.filter(
+        { customer_name: { $regex: term, $options: "i" }, status: "completed" },
+        { limit: 300 },
+      ),
+      client.entities.Meetup.filter({ customer_name: { $regex: term, $options: "i" } }, { limit: 300 }),
+    ]);
+
+    const saleRows = arr(sales);
+    const meetupRows = arr(meetups);
+
+    const sizeCounts = new Map();
+    const bump = (size) => {
+      const key = String(size ?? "").trim();
+      if (!key) return;
+      sizeCounts.set(key, (sizeCounts.get(key) || 0) + 1);
+    };
+    for (const sale of saleRows) bump(sale.size);
+    for (const meetup of meetupRows) for (const item of meetup.items ?? []) bump(item.size);
+
+    const dates = [
+      ...saleRows.map((sale) => sale.sale_date),
+      ...meetupRows.filter((meetup) => meetup.status === "Completed").map((meetup) => meetup.date),
+    ]
+      .filter(Boolean)
+      .sort();
+
+    return {
+      meetups: meetupRows.length,
+      orders: new Set(saleRows.map((sale) => sale.order_id || sale.id)).size,
+      spent: saleRows.reduce(
+        (sum, sale) => sum + (Number(sale.sale_price) || 0) * (Number(sale.quantity) || 0),
+        0,
+      ),
+      usualSize: [...sizeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "",
+      last: dates[dates.length - 1] ?? "",
+      noShows: meetupRows.filter((meetup) => meetup.status === "No-show").length,
+      canceled: meetupRows.filter((meetup) => meetup.status === "Canceled").length,
+    };
+  });
+
+// The nightly close-out: what came in by cash vs. app, and what is still owed.
+export const getSettleUp = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.canViewFinancials) throw denied("You do not have access to financial reports.");
+    const client = svc;
+    const day = todayISO();
+    const [sales, meetups] = await Promise.all([
+      client.entities.Sale.filter({ sale_date: day, status: "completed" }, { limit: 500 }),
+      client.entities.Meetup.filter({ date: day }, { limit: 200 }),
+    ]);
+
+    const byMethod = new Map();
+    let pendingTotal = 0;
+    let pendingCount = 0;
+    for (const sale of arr(sales)) {
+      const amount = (Number(sale.sale_price) || 0) * (Number(sale.quantity) || 0);
+      if (sale.payment_status === "Pending") {
+        pendingTotal += amount;
+        pendingCount += 1;
+        continue;
+      }
+      const key = sale.payment_method || "Other";
+      const current = byMethod.get(key) ?? { method: key, amount: 0, units: 0 };
+      current.amount += amount;
+      current.units += Number(sale.quantity) || 0;
+      byMethod.set(key, current);
+    }
+
+    const methods = [...byMethod.values()].sort((a, b) => b.amount - a.amount);
+    const cash = methods.filter((m) => m.method === "Cash").reduce((sum, m) => sum + m.amount, 0);
+    const digital = methods.filter((m) => m.method !== "Cash").reduce((sum, m) => sum + m.amount, 0);
+
+    const unpaid = arr(meetups)
+      .filter(
+        (meetup) =>
+          meetup.payment_status !== "Paid" &&
+          !meetup.sale_order_id &&
+          !["Canceled", "No-show"].includes(meetup.status),
+      )
+      .map((meetup) => ({
+        id: meetup.id,
+        customer_name: meetup.customer_name,
+        time: meetup.time || "",
+        total: (meetup.items ?? []).reduce(
+          (sum, item) => sum + (Number(item.price) || 0) * (Number(item.quantity) || 1),
+          0,
+        ),
+      }));
+
+    return {
+      day,
+      methods,
+      cash,
+      digital,
+      total: cash + digital,
+      units: methods.reduce((sum, method) => sum + method.units, 0),
+      pendingTotal,
+      pendingCount,
+      unpaid,
+      unpaidTotal: unpaid.reduce((sum, meetup) => sum + meetup.total, 0),
+    };
+  });
+
+// Sizes that actually sell but are down to nothing, judged on the last 30 days.
+export const getRestockNeeds = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const since = addDaysISO(todayISO(), -30);
+    const [sales, products, variants, meetups] = await Promise.all([
+      client.entities.Sale.filter({ status: "completed", sale_date: { $gte: since } }, { limit: 2000 }),
+      client.entities.Product.list({ limit: 500 }),
+      client.entities.ProductVariant.list({ limit: 5000 }),
+      client.entities.Meetup.filter({ status: { $in: HOLDS_STOCK } }, { limit: 1000 }),
+    ]);
+
+    const sold = new Map();
+    for (const sale of arr(sales)) {
+      if (!sale.variant_id) continue;
+      sold.set(sale.variant_id, (sold.get(sale.variant_id) || 0) + (Number(sale.quantity) || 0));
+    }
+
+    const holds = holdsByVariant(arr(meetups));
+    const productById = new Map(arr(products).map((product) => [product.id, product]));
+
+    const rows = [];
+    const hidden = [];
+    for (const variant of arr(variants)) {
+      const product = productById.get(variant.product_id);
+      if (!product) continue;
+      const sold30 = sold.get(variant.id) || 0;
+      if (sold30 === 0) continue;
+      const onHand = Number(variant.quantity) || 0;
+      const held = holds.get(variant.id) || 0;
+      const available = onHand - held;
+      const threshold = Number(product.low_stock_threshold) || 1;
+      if (available > threshold) continue;
+      const row = {
+        variant_id: variant.id,
+        product_id: product.id,
+        product_name: product.name,
+        brand: product.brand || "",
+        color: variant.color || product.color || "",
+        size: String(variant.size ?? ""),
+        available: Math.max(0, available),
+        onHand,
+        reserved: held,
+        sold30,
+      };
+      // A size marked "not restocking" stays out of the list but is still
+      // reachable, so it can always be put back.
+      if (variant.ignore_low_stock) hidden.push(row);
+      else rows.push(row);
+    }
+
+    const byNeed = (a, b) => b.sold30 - a.sold30 || a.available - b.available;
+    return {
+      rows: rows.sort(byNeed).slice(0, 100),
+      hidden: hidden.sort(byNeed).slice(0, 100),
+    };
+  });
+
+export const logClientActivity = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ action: z.string().min(1), entity: z.string().optional(), record_id: z.string().optional(), details: z.string().optional() }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    await logActivity(svc, context.user, data.action, data.entity, data.record_id, data.details);
+    return { ok: true };
+  });
+
+export const getBusinessSettings = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    requireTeam(context.user);
+    const settings = await getSettings(svc);
+    return {
+      id: settings?.id ?? null,
+      low_stock_threshold: Number(settings?.low_stock_threshold ?? 1),
+    };
+  });
+
+export const saveBusinessSettings = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ low_stock_threshold: z.coerce.number().int().min(0).max(1000) }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const settings = await getSettings(client);
+    const saved = settings
+      ? await client.entities.Settings.update(settings.id, { low_stock_threshold: data.low_stock_threshold })
+      : await client.entities.Settings.create({ low_stock_threshold: data.low_stock_threshold });
+    await logActivity(
+      client,
+      context.user,
+      "Settings updated",
+      "Settings",
+      saved.id,
+      `Low stock threshold: ${data.low_stock_threshold}`,
+    );
+    return { id: saved.id, low_stock_threshold: Number(saved.low_stock_threshold) };
+  });
+
+export const quickRestock = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ variant_id: z.string(), delta: z.coerce.number().int().min(-100).max(100) }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    if (data.delta === 0) throw new Error("Nothing to change.");
+    const client = svc;
+    const variant = await client.entities.ProductVariant.get(data.variant_id);
+    const product = await client.entities.Product.get(variant.product_id).catch(() => null);
+    const before = Number(variant.quantity) || 0;
+    const after = Math.max(0, before + data.delta);
+    if (after === before) throw new Error("That size is already at 0.");
+
+    // Stock coming back in clears the "not restocking" flag on its own.
+    const patch = { quantity: after };
+    if (after > 0 && variant.ignore_low_stock) patch.ignore_low_stock = false;
+    await client.entities.ProductVariant.update(variant.id, patch);
+    await recomputeProduct(client, variant.product_id);
+
+    const moved = after - before;
+    const cost = Number(product?.cost) || 0;
+    await client.entities.Restock.create({
+      product_id: variant.product_id,
+      product_name: product?.name || "",
+      variant_id: variant.id,
+      size: String(variant.size),
+      supplier: product?.supplier || "",
+      quantity: Math.abs(moved),
+      cost_per_unit: cost,
+      total_cost: Math.abs(moved) * cost,
+      order_date: todayISO(),
+      status: "Received",
+      received_by: context.user.full_name || context.user.email,
+      received_date: todayISO(),
+      notes: `Quick ${moved > 0 ? "restock" : "adjustment"}: ${before} → ${after}`,
+    });
+    await logActivity(
+      client,
+      context.user,
+      "Stock adjusted",
+      "ProductVariant",
+      variant.id,
+      `${product?.name || "Item"} size ${variant.size}: ${before} → ${after}`,
+    );
+    return { quantity: after, ignore_low_stock: Boolean(patch.ignore_low_stock ?? variant.ignore_low_stock) };
+  });
+
+// "Not restocking" is a per-size decision: the size drops off the running-low
+// list until stock is added back, which clears the flag on its own.
+export const setRestockFlag = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ variant_id: z.string(), ignored: z.boolean() }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const variant = await client.entities.ProductVariant.get(data.variant_id).catch(() => null);
+    if (!variant) throw new Error("That size is no longer in inventory.");
+    await client.entities.ProductVariant.update(variant.id, { ignore_low_stock: data.ignored });
+    await logActivity(
+      client,
+      context.user,
+      data.ignored ? "Size marked not restocking" : "Size back on restock list",
+      "ProductVariant",
+      variant.id,
+      `Size ${variant.size}`,
+    );
+    return { id: variant.id, ignore_low_stock: data.ignored };
+  });
+
+// Only a size with nothing on hand and nothing held for a meetup can go. Sales
+// keep their own copy of the product name and size, so history is untouched.
+export const deleteVariant = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ variant_id: z.string() }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const variant = await client.entities.ProductVariant.get(data.variant_id).catch(() => null);
+    if (!variant) throw new Error("That size is no longer in inventory.");
+    const holds = await loadHolds(client);
+    if ((Number(variant.quantity) || 0) > 0 || (holds.get(variant.id) || 0) > 0) {
+      throw new Error("Only a size with 0 on hand and 0 reserved can be removed.");
+    }
+    const product = await client.entities.Product.get(variant.product_id).catch(() => null);
+    await client.entities.ProductVariant.delete(variant.id);
+    await recomputeProduct(client, variant.product_id, holds);
+    const remaining = arr(
+      await client.entities.ProductVariant.filter({ product_id: variant.product_id }, { limit: 500 }),
+    ).length;
+    await logActivity(
+      client,
+      context.user,
+      "Size removed",
+      "ProductVariant",
+      variant.id,
+      `${product?.name || "Item"} · size ${variant.size}`,
+    );
+    // The caller is told when that was the colorway's last size, so it can offer
+    // to clear the empty colorway too.
+    return {
+      ok: true,
+      product_id: variant.product_id,
+      product_name: product?.name ?? "",
+      remaining,
+    };
+  });
+
+export const markOrderPaid = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ order_id: z.string() }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    await client.entities.Sale.updateMany({ order_id: data.order_id }, { $set: { payment_status: "Paid" } });
+    const meetups = arr(await client.entities.Meetup.filter({ sale_order_id: data.order_id }, { limit: 5 }));
+    for (const meetup of meetups) {
+      await client.entities.Meetup.update(meetup.id, { payment_status: "Paid" });
+    }
+    await logActivity(client, context.user, "Order marked paid", "Sale", data.order_id, "");
+    return { ok: true };
+  });
+
+export const updateOrder = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      order_id: z.string(),
+      customer_name: z.string().optional(),
+      notes: z.string().optional(),
+      payment_method: z.string().optional(),
+      payment_status: z.string().optional(),
+      sale_date: z.string().optional(),
+      prices: z.array(z.object({ id: z.string(), sale_price: z.coerce.number().min(0) })).optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const sales = arr(await client.entities.Sale.filter({ order_id: data.order_id }, { limit: 100 }));
+    if (sales.length === 0) throw new Error("That order no longer exists.");
+
+    const shared = {};
+    if (data.customer_name !== undefined) shared.customer_name = data.customer_name;
+    if (data.notes !== undefined) shared.notes = data.notes;
+    if (data.payment_method) shared.payment_method = data.payment_method;
+    if (data.payment_status) shared.payment_status = data.payment_status;
+    if (data.sale_date) shared.sale_date = data.sale_date;
+
+    if (Object.keys(shared).length > 0) {
+      await client.entities.Sale.updateMany({ order_id: data.order_id }, { $set: shared });
+    }
+
+    for (const entry of data.prices ?? []) {
+      const sale = sales.find((row) => row.id === entry.id);
+      if (!sale) continue;
+      const cost = Number(sale.cost_at_sale) || 0;
+      await client.entities.Sale.update(sale.id, {
+        sale_price: entry.sale_price,
+        gross_profit: (entry.sale_price - cost) * (Number(sale.quantity) || 0),
+      });
+    }
+
+    const meetupPatch = {};
+    if (data.payment_status) meetupPatch.payment_status = data.payment_status === "Paid" ? "Paid" : "Unpaid";
+    if (data.payment_method) meetupPatch.payment_method = data.payment_method;
+    if (data.sale_date) meetupPatch.date = data.sale_date;
+    if (data.customer_name !== undefined) meetupPatch.customer_name = data.customer_name || "Walk-in";
+    if (data.notes !== undefined) meetupPatch.notes = data.notes;
+    if (Object.keys(meetupPatch).length > 0) {
+      const meetups = arr(await client.entities.Meetup.filter({ sale_order_id: data.order_id }, { limit: 5 }));
+      for (const meetup of meetups) {
+        await client.entities.Meetup.update(meetup.id, meetupPatch);
+      }
+    }
+
+    await logActivity(client, context.user, "Sale edited", "Sale", data.order_id, Object.keys(shared).join(", "));
+    return { ok: true };
+  });

@@ -1,0 +1,127 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 240 8% 9%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 8% 9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 8% 9%;
+    --primary: 228 85% 56%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 228 100% 97%;
+    --secondary-foreground: 228 55% 32%;
+    --muted: 240 5% 96%;
+    --muted-foreground: 240 4% 45%;
+    --accent: 228 100% 97%;
+    --accent-foreground: 228 65% 38%;
+    --destructive: 0 65% 51%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 240 6% 90%;
+    --input: 240 6% 90%;
+    --ring: 228 85% 56%;
+    --chart-1: 228 85% 56%;
+    --chart-2: 228 55% 72%;
+    --chart-3: 152 45% 42%;
+    --chart-4: 32 80% 55%;
+    --chart-5: 240 6% 40%;
+    --radius: 0.875rem;
+    --font-heading: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    --font-body: "Inter", ui-sans-serif, system-ui, sans-serif;
+    --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    --sidebar-background: 0 0% 100%;
+    --sidebar-foreground: 240 8% 20%;
+    --sidebar-primary: 228 85% 56%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 228 100% 97%;
+    --sidebar-accent-foreground: 228 65% 38%;
+    --sidebar-border: 240 6% 92%;
+    --sidebar-ring: 228 85% 56%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    overflow-x: hidden;
+  }
+
+  body {
+    @apply bg-background text-foreground font-body antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04";
+    min-height: 100dvh;
+    overflow-x: hidden;
+    /* clip does not create a scroll container, so the sticky header keeps working */
+    overflow-x: clip;
+  }
+
+  a,
+  button,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+
+  /* iOS Safari zooms the page in whenever a field's text is under 16px. Fields
+     carry text-[16px] sm:text-sm, and this keeps every one of them at 16px on
+     phones and on iPhone or iPad in either orientation. */
+  @media (max-width: 639px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+    select:not([multiple]),
+    textarea:not([hidden]) {
+      font-size: 16px;
+    }
+  }
+
+  @supports (-webkit-touch-callout: none) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+    select:not([multiple]),
+    textarea:not([hidden]) {
+      font-size: 16px;
+    }
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    @apply font-heading;
+    letter-spacing: -0.02em;
+  }
+
+  input,
+  select,
+  textarea,
+  button {
+    font-family: inherit;
+  }
+}
+
+@layer utilities {
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+
+  /* Room for the fixed bottom bar plus the iPhone home indicator. */
+  .pb-safe-nav {
+    padding-bottom: calc(7rem + env(safe-area-inset-bottom));
+  }
+}
