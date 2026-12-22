@@ -1,7 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ExternalLink, Loader2, Plus, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronDown, ExternalLink, Loader2, Plus, Search, Trash2 } from "lucide-react";
 import ConfirmDialog from "@/components/mgmt/ConfirmDialog";
 import StockStepper from "@/components/mgmt/StockStepper";
 import { availableOf, fetchInventory, productStock, variantsFor } from "@/lib/db";
@@ -49,6 +49,11 @@ function StylePage() {
   const { profile } = useAccess();
   const { data, isLoading } = useQuery({ queryKey: ["inventory"], queryFn: fetchInventory });
   const [notice, setNotice] = useState("");
+  // Which colorways are open on this style. null = not decided yet (set once
+  // the colors are known: a single color starts open, 2+ colors start closed).
+  const [expanded, setExpanded] = useState(null);
+  const [colorQuery, setColorQuery] = useState("");
+  const [inStockOnly, setInStockOnly] = useState(false);
 
   const products = data?.products ?? [];
   const variants = data?.variants ?? [];
@@ -127,15 +132,32 @@ function StylePage() {
       />
 
       <ColorwayList
+        key={styleKey(seed)}
         group={group}
         meetups={meetups}
+        expanded={expanded}
+        setExpanded={setExpanded}
+        colorQuery={colorQuery}
+        setColorQuery={setColorQuery}
+        inStockOnly={inStockOnly}
+        setInStockOnly={setInStockOnly}
         canDelete={profile.isOwner}
         canViewFinancials={profile.canViewFinancials}
         onChanged={refresh}
         onNotice={setNotice}
       />
 
-      <AddColorway seed={seed} onAdded={refresh} onNotice={setNotice} />
+      <AddColorway
+        seed={seed}
+        onAdded={async (newId) => {
+          // Open the new color right away and clear filters that could hide it.
+          if (newId) setExpanded((cur) => new Set([...(cur ?? []), newId]));
+          setColorQuery("");
+          setInStockOnly(false);
+          await refresh();
+        }}
+        onNotice={setNotice}
+      />
 
       {profile.isOwner && (
         <DeleteStyle
@@ -174,6 +196,7 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
   const [form, setForm] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [open, setOpen] = useState(false);
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
 
   const save = async () => {
@@ -209,9 +232,24 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
   const categories = CATEGORIES.includes(form.category) ? CATEGORIES : [...CATEGORIES, form.category];
 
   return (
-    <section className="mt-3 rounded-2xl border border-border bg-white p-3.5">
-      <h2 className="text-sm font-bold">Style details</h2>
-      <p className="mt-0.5 text-xs text-muted-foreground">
+    <section className="mt-3 rounded-2xl border border-border bg-white">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex min-h-[52px] w-full items-center gap-2 px-3.5 py-2.5 text-left"
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-bold">Style details</span>
+          <span className="block truncate text-xs text-muted-foreground">
+            Edit all colorways (price, name, brand{canViewFinancials ? ", cost" : ""}…)
+          </span>
+        </span>
+        <ChevronDown className={cn("h-4 w-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
+      </button>
+      {open && (
+      <div className="border-t border-border px-3.5 pb-3.5">
+      <p className="mt-2.5 text-xs text-muted-foreground">
         Changes here apply to all {members.length} colorway{members.length === 1 ? "" : "s"} of this style.
       </p>
       <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -252,6 +290,8 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
         {busy && <Loader2 className="h-4 w-4 animate-spin" />}
         Save to all colorways
       </button>
+      </div>
+      )}
     </section>
   );
 }
@@ -265,16 +305,10 @@ function Field({ label, children }) {
   );
 }
 
-function ColorwayList({ group, meetups, canDelete, canViewFinancials, onChanged, onNotice }) {
-  const [selecting, setSelecting] = useState(false);
-  const [picked, setPicked] = useState(() => new Set());
-  const [confirm, setConfirm] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-
+function listColorways(group) {
   // One entry per colorway record. Normally a color is one product; if older
   // duplicates are still split, each record is listed so it can be managed.
-  const colorways = group.colors.flatMap((color) => {
+  return group.colors.flatMap((color) => {
     const byProduct = new Map();
     if (color.product) byProduct.set(color.product.id, { product: color.product, label: color.label, sizes: [] });
     for (const entry of color.sizes) {
@@ -284,6 +318,63 @@ function ColorwayList({ group, meetups, canDelete, canViewFinancials, onChanged,
     }
     return [...byProduct.values()];
   });
+}
+
+function ColorwayList({
+  group,
+  meetups,
+  canDelete,
+  canViewFinancials,
+  onChanged,
+  onNotice,
+  expanded,
+  setExpanded,
+  colorQuery,
+  setColorQuery,
+  inStockOnly,
+  setInStockOnly,
+}) {
+  const [selecting, setSelecting] = useState(false);
+  const [picked, setPicked] = useState(() => new Set());
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const colorways = listColorways(group);
+  const ids = colorways.map((c) => c.product.id);
+
+  // Decide the starting state once: one color opens, several stay closed.
+  useEffect(() => {
+    if (expanded === null && ids.length > 0) setExpanded(new Set(ids.length === 1 ? ids : []));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expanded, ids.length]);
+  const openSet = expanded ?? new Set(ids.length === 1 ? ids : []);
+
+  const toggleOpen = (pid) =>
+    setExpanded((cur) => {
+      const next = new Set(cur ?? openSet);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+
+  const words = colorQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = colorways.filter((c) => {
+    if (inStockOnly && c.sizes.reduce((sum, v) => sum + availableOf(v), 0) <= 0) return false;
+    const hay = (c.label + " " + (c.product.sku || "")).toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+  const allShownOpen = shown.length > 0 && shown.every((c) => openSet.has(c.product.id));
+  const toggleAll = () =>
+    setExpanded((cur) => {
+      const next = new Set(cur ?? openSet);
+      for (const c of shown) {
+        if (allShownOpen) next.delete(c.product.id);
+        else next.add(c.product.id);
+      }
+      return next;
+    });
+  const filtering = words.length > 0 || inStockOnly;
 
   const pickedList = colorways.filter((c) => picked.has(c.product.id));
   const pickedSizes = pickedList.flatMap((c) => c.sizes);
@@ -333,6 +424,45 @@ function ColorwayList({ group, meetups, canDelete, canViewFinancials, onChanged,
         )}
       </div>
 
+      {(colorways.length > 1 || colorways.length > 5) && (
+        <div className="mb-2 space-y-2">
+          {colorways.length > 5 && (
+            <label className="relative block">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <input
+                type="search"
+                value={colorQuery}
+                onChange={(e) => setColorQuery(e.target.value)}
+                placeholder="Search colors..."
+                aria-label="Search colors"
+                className="h-10 w-full min-w-0 rounded-xl border border-border bg-white pl-9 pr-3 text-[16px] outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/15 sm:text-sm"
+              />
+            </label>
+          )}
+          {colorways.length > 1 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setInStockOnly((v) => !v)}
+                aria-pressed={inStockOnly}
+                className={cn(
+                  "inline-flex h-9 items-center rounded-full border px-3 text-xs font-semibold",
+                  inStockOnly ? "border-primary bg-primary text-primary-foreground" : "border-border bg-white",
+                )}
+              >
+                In stock only
+              </button>
+              <span className="min-w-0 truncate text-xs font-semibold text-muted-foreground">
+                {filtering ? shown.length + " of " + colorways.length : colorways.length + " colors"}
+              </span>
+              <button type="button" onClick={toggleAll} disabled={shown.length === 0} className={cn(smallBtn, "ml-auto shrink-0")}>
+                {allShownOpen ? "Collapse all" : "Expand all"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {selecting && (
         <div className="mb-2 flex flex-wrap items-center gap-2 rounded-xl border border-border bg-white p-2">
           <button
@@ -354,11 +484,18 @@ function ColorwayList({ group, meetups, canDelete, canViewFinancials, onChanged,
         </div>
       )}
 
-      <div className="space-y-2">
-        {colorways.map((c) => (
+      <div className="space-y-1.5">
+        {shown.length === 0 && (
+          <p className="rounded-xl border border-dashed border-border bg-white px-3 py-4 text-center text-xs text-muted-foreground">
+            No colors match.
+          </p>
+        )}
+        {shown.map((c) => (
           <ColorwayCard
             key={c.product.id}
             colorway={c}
+            open={openSet.has(c.product.id)}
+            onToggleOpen={() => toggleOpen(c.product.id)}
             selecting={selecting}
             checked={picked.has(c.product.id)}
             onToggle={() => toggle(c.product.id)}
@@ -388,7 +525,15 @@ function ColorwayList({ group, meetups, canDelete, canViewFinancials, onChanged,
   );
 }
 
-function ColorwayCard({ colorway, selecting, checked, onToggle, canViewFinancials, onChanged, onNotice }) {
+function sizeSummary(sizes) {
+  if (sizes.length === 0) return "No sizes";
+  const names = sizes.map((v) => String(v.size ?? "").trim()).filter(Boolean);
+  const joined = names.join(", ");
+  if (joined.length <= 22) return joined;
+  return sizes.length + " size" + (sizes.length === 1 ? "" : "s");
+}
+
+function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onToggle, canViewFinancials, onChanged, onNotice }) {
   const { product, label, sizes } = colorway;
   const available = sizes.reduce((s, v) => s + availableOf(v), 0);
   const reserved = sizes.reduce((s, v) => s + (Number(v.reserved) || 0), 0);
@@ -440,37 +585,64 @@ function ColorwayCard({ colorway, selecting, checked, onToggle, canViewFinancial
     }, "Could not add that size.");
 
   return (
-    <div className={cn("rounded-2xl border bg-white", checked ? "border-primary ring-2 ring-primary/20" : "border-border")}>
-      <div className="flex items-center gap-2.5 px-3 pt-3">
+    <div
+      data-colorway={label}
+      data-open={open ? "true" : "false"}
+      className={cn("overflow-hidden rounded-xl border bg-white", checked ? "border-primary ring-2 ring-primary/20" : "border-border")}
+    >
+      <div className="flex items-stretch">
         {selecting && (
-          <input
-            type="checkbox"
-            checked={checked}
-            onChange={onToggle}
-            aria-label={"Select " + label}
-            className="h-6 w-6 shrink-0 accent-[hsl(var(--primary))]"
-          />
+          <label
+            className="flex w-12 shrink-0 cursor-pointer items-center justify-center border-r border-border"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              type="checkbox"
+              checked={checked}
+              onChange={onToggle}
+              aria-label={"Select " + label}
+              className="h-6 w-6 accent-[hsl(var(--primary))]"
+            />
+          </label>
         )}
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold">{label}</p>
-          <p className="truncate text-xs text-muted-foreground">
-            {money(product.price)}
-            {canViewFinancials && <> · Cost {money(product.cost)}</>}
-            {" · "}
-            <span className={cn("font-semibold", available <= 0 ? "text-red-600" : "text-foreground")}>{available} available</span>
-            {reserved > 0 && <span className="font-semibold text-amber-600"> · {reserved} reserved</span>}
-          </p>
-        </div>
-        <Link
-          to="/inventory/$productId"
-          params={{ productId: product.id }}
-          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-border px-2.5 text-[11px] font-semibold text-primary"
+        <button
+          type="button"
+          onClick={onToggleOpen}
+          aria-expanded={open}
+          aria-label={(open ? "Collapse " : "Expand ") + label}
+          className="flex min-h-[56px] min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left"
         >
-          Open <ExternalLink className="h-3 w-3" />
-        </Link>
+          <span className="min-w-0 flex-1">
+            <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span className="max-w-full truncate text-sm font-semibold">{label}</span>
+              <span className="flex shrink-0 items-center gap-1">
+              <span
+                className={cn(
+                  "shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-bold tabular-nums",
+                  available <= 0 ? "bg-red-50 text-red-600" : "bg-muted text-foreground",
+                )}
+              >
+                {available} avail
+              </span>
+              {reserved > 0 && (
+                <span className="text-[11px] font-semibold text-amber-600">· {reserved} res</span>
+              )}
+              </span>
+            </span>
+            <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+              {sizeSummary(sizes)} · {money(product.price)}
+              {canViewFinancials && <> · Cost {money(product.cost)}</>}
+            </span>
+          </span>
+          <ChevronDown
+            className={cn("h-4 w-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")}
+          />
+        </button>
       </div>
 
-      <ul className="mt-2 divide-y divide-border border-t border-border">
+      {open && (
+      <>
+      <ul className="divide-y divide-border border-t border-border">
         {sizes.length === 0 ? (
           <li className="px-3 py-2 text-xs text-muted-foreground">No sizes yet.</li>
         ) : (
@@ -526,6 +698,13 @@ function ColorwayCard({ colorway, selecting, checked, onToggle, canViewFinancial
             <Trash2 className="h-3 w-3" /> Remove {emptySizes.length} empty size{emptySizes.length === 1 ? "" : "s"}
           </button>
         )}
+        <Link
+          to="/inventory/$productId"
+          params={{ productId: product.id }}
+          className="ml-auto inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-border px-2.5 text-[11px] font-semibold text-primary"
+        >
+          Open <ExternalLink className="h-3 w-3" />
+        </Link>
       </div>
 
       {addingSize && (
@@ -551,6 +730,8 @@ function ColorwayCard({ colorway, selecting, checked, onToggle, canViewFinancial
         </div>
       )}
       {error && <p className="px-3 pb-2 text-xs font-medium text-red-600">{error}</p>}
+      </>
+      )}
 
       <ConfirmDialog
         open={zeroAsk}
@@ -597,13 +778,13 @@ function AddColorway({ seed, onAdded, onNotice }) {
         .map((s) => s.trim())
         .filter(Boolean)
         .map((size) => ({ size, quantity: Number(qty) || 0 }));
-      await addStyleColorway({ data: { product_id: seed.id, color: color.trim(), sizes: list } });
+      const res = await addStyleColorway({ data: { product_id: seed.id, color: color.trim(), sizes: list } });
       onNotice("Added " + color.trim() + ".");
       setColor("");
       setSizes("");
       setQty("");
       setOpen(false);
-      await onAdded();
+      await onAdded(res?.id);
     } catch (err) {
       setError(friendlyError(err, "Could not add that colorway."));
     } finally {
