@@ -1,16 +1,22 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Download, Package, PackagePlus, Plus, Search, Upload } from "lucide-react";
+import { CheckSquare, Download, Package, PackagePlus, Plus, Search, Trash2, Upload } from "lucide-react";
 import PageHeader from "@/components/mgmt/PageHeader";
 import EmptyState from "@/components/mgmt/EmptyState";
 import ImportDialog from "@/components/mgmt/ImportDialog";
-import InventoryGroupCard from "@/components/mgmt/InventoryGroupCard";
+import InventoryGroupCard, { groupProductIds } from "@/components/mgmt/InventoryGroupCard";
+import ConfirmDialog from "@/components/mgmt/ConfirmDialog";
 import RestockNeedsList from "@/components/mgmt/RestockNeedsList";
 import { availableOf, downloadCsv, fetchInventory, productStock, variantsFor } from "@/lib/db";
 import { buildGroups } from "@/lib/inventoryGroups";
 import { readUi, writeUi } from "@/lib/uiState";
 import { cn } from "@/lib/utils";
+import { useAccess } from "@/lib/access";
+import { isOpenHold } from "@/lib/holds";
+import { friendlyError, markStale } from "@/lib/sync";
+import { deleteProductsBulk } from "@/lib/server-fns";
+import { useQueryClient } from "@tanstack/react-query";
 
 export const Route = createFileRoute("/_authed/inventory/")({
   validateSearch: (search) => ({ import: search.import || undefined }),
@@ -29,6 +35,8 @@ const FILTER_KEY = "midmo.inv.filters";
 const savedFilters = () => readUi(FILTER_KEY, {});
 
 function InventoryPage() {
+  const { profile } = useAccess();
+  const queryClient = useQueryClient();
   const search = Route.useSearch();
   const [importOpen, setImportOpen] = useState(Boolean(search.import));
   const [term, setTerm] = useState(() => savedFilters().term || "");
@@ -37,6 +45,11 @@ function InventoryPage() {
   const [size, setSize] = useState(() => savedFilters().size || "");
   const [stock, setStock] = useState(() => savedFilters().stock || "");
   const [sort, setSort] = useState(() => savedFilters().sort || "newest");
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState(() => new Set());
+  const [deleteAsk, setDeleteAsk] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
 
   useEffect(() => {
     writeUi(FILTER_KEY, { term, category, brand, size, stock, sort });
@@ -75,7 +88,9 @@ function InventoryPage() {
     const q = term.trim().toLowerCase();
     let list = rows.filter((row) => {
       const p = row.product;
-      if (q && ![p.name, p.brand, p.model, p.sku, p.color].filter(Boolean).some((v) => String(v).toLowerCase().includes(q))) return false;
+      if (q && ![p.name, p.brand, p.category, p.model, p.sku, p.color, ...row.variants.flatMap((v) => [v.color, v.sku])]
+          .filter(Boolean)
+          .some((v) => String(v).toLowerCase().includes(q))) return false;
       if (category && p.category !== category) return false;
       if (brand && p.brand !== brand) return false;
       if (size && !row.variants.some((v) => String(v.size) === size && availableOf(v) > 0)) return false;
@@ -144,6 +159,68 @@ function InventoryPage() {
     downloadCsv(`midmo-inventory-${new Date().toISOString().slice(0, 10)}.csv`, [header, ...body]);
   };
 
+  const toggleIds = (ids) =>
+    setSelected((cur) => {
+      const next = new Set(cur);
+      const all = ids.length > 0 && ids.every((id) => next.has(id));
+      for (const id of ids) {
+        if (all) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+
+  // "Out of stock" lists any colorway that has at least one sold-out size, so a
+  // shown style can still hold in-stock colors. Selecting from that view only
+  // ever picks colorways that are really out of stock (nothing available).
+  const outOnly = stock === "out";
+  const outIds = new Set(filtered.filter((r) => r.available <= 0).map((r) => r.product.id));
+  const selectableIds = (g) => {
+    const ids = groupProductIds(g);
+    return outOnly ? ids.filter((id) => outIds.has(id)) : ids;
+  };
+  const shownIds = groups.flatMap(selectableIds);
+  const allShownSelected = shownIds.length > 0 && shownIds.every((id) => selected.has(id));
+  const selectedStyles = groups.filter((g) => {
+    const ids = groupProductIds(g);
+    return ids.length > 0 && ids.every((id) => selected.has(id));
+  }).length;
+  // Styles that are only partly selected still count their picked colorways.
+  const partialStyles = groups.filter((g) => {
+    const ids = groupProductIds(g);
+    const n = ids.filter((id) => selected.has(id)).length;
+    return n > 0 && n < ids.length;
+  }).length;
+  const selectedProducts = rows.filter((r) => selected.has(r.product.id));
+  const selectedSizes = selectedProducts.reduce((n, r) => n + r.variants.length, 0);
+  const selectedVariantIds = new Set(selectedProducts.flatMap((r) => r.variants.map((v) => v.id)));
+  const heldMeetups = meetups.filter(
+    (m) => isOpenHold(m) && (m.items ?? []).some((i) => selectedVariantIds.has(i?.variant_id)),
+  ).length;
+
+  const exitSelect = () => {
+    setSelectMode(false);
+    setSelected(new Set());
+  };
+
+  const deleteSelected = async () => {
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      await deleteProductsBulk({ data: { ids: [...selected] } });
+      setDeleteAsk(false);
+      exitSelect();
+      markStale(queryClient, ["dashboard", "restock-needs"]);
+      await queryClient.invalidateQueries({ queryKey: ["inventory"] });
+    } catch (err) {
+      setDeleteError(friendlyError(err, "Could not delete the selected items."));
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+
   return (
     <>
       <PageHeader
@@ -174,12 +251,32 @@ function InventoryPage() {
         <span className="leading-tight">Restock / receive delivery</span>
       </Link>
 
+      {profile.isOwner && rows.length > 0 && (
+        <div className="mt-3 flex justify-end">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectMode((v) => !v);
+              setSelected(new Set());
+              setDeleteError("");
+            }}
+            aria-pressed={selectMode}
+            className={cn(
+              "inline-flex h-10 items-center gap-1.5 rounded-full border px-4 text-sm font-semibold",
+              selectMode ? "border-primary bg-primary text-primary-foreground" : "border-border bg-white",
+            )}
+          >
+            <CheckSquare className="h-4 w-4" /> {selectMode ? "Done selecting" : "Select"}
+          </button>
+        </div>
+      )}
+
       <div className="relative">
         <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
         <input
           value={term}
           onChange={(e) => setTerm(e.target.value)}
-          placeholder="Search products, brands, SKUs"
+          placeholder="Search name, brand, category, color, SKU"
           className="h-11 w-full rounded-xl border border-border bg-white pl-11 pr-4 text-[16px] sm:text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
         />
       </div>
@@ -235,12 +332,78 @@ function InventoryPage() {
           />
         </div>
       ) : (
-        <div className="mt-4 space-y-2">
+        <div className={selectMode ? "mt-4 space-y-2 pb-32" : "mt-4 space-y-2"}>
           {groups.map((group) => (
-            <InventoryGroupCard key={group.key} group={group} meetups={meetups} />
+            <InventoryGroupCard
+              key={group.key}
+              group={group}
+              meetups={meetups}
+              selectMode={selectMode}
+              selectedIds={selected}
+              onToggleStyle={(ids) => toggleIds(outOnly ? ids.filter((id) => outIds.has(id)) : ids)}
+              outOnly={outOnly}
+              onToggleColorway={toggleIds}
+            />
           ))}
         </div>
       )}
+
+      {selectMode && (
+        <div className="fixed inset-x-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom))] z-40 px-3 lg:bottom-6">
+          <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2 rounded-2xl border border-border bg-white p-2.5 shadow-lg">
+            <p className="min-w-0 flex-1 basis-full text-xs font-semibold sm:basis-auto">
+              {plural(selectedStyles, "style")}
+              {partialStyles > 0 ? " + " + plural(partialStyles, "partial style") : ""} · {plural(selected.size, "colorway")} selected
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                setSelected((cur) => {
+                  const next = new Set(cur);
+                  if (allShownSelected) shownIds.forEach((id) => next.delete(id));
+                  else shownIds.forEach((id) => next.add(id));
+                  return next;
+                })
+              }
+              className="h-10 rounded-full border border-border bg-white px-3 text-xs font-semibold"
+            >
+              {allShownSelected ? "Unselect shown" : "Select all shown"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelected(new Set())}
+              disabled={selected.size === 0}
+              className="h-10 rounded-full border border-border bg-white px-3 text-xs font-semibold disabled:opacity-40"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              onClick={() => setDeleteAsk(true)}
+              disabled={selected.size === 0}
+              className="inline-flex h-10 items-center gap-1 rounded-full bg-red-600 px-3.5 text-xs font-semibold text-white disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete selected
+            </button>
+            {deleteError && <p className="basis-full text-xs font-medium text-red-600">{deleteError}</p>}
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={deleteAsk}
+        onOpenChange={setDeleteAsk}
+        title={"Delete " + plural(selected.size, "colorway") + "?"}
+        description={
+          "This removes " + plural(selectedStyles + partialStyles, "style") +
+          " (" + plural(selected.size, "colorway") + ", " + plural(selectedSizes, "size") + ") from inventory. Past sales keep their own records." +
+          (heldMeetups > 0 ? " Warning: " + plural(heldMeetups, "active meetup") + (heldMeetups === 1 ? " still holds" : " still hold") + " items from this selection." : "")
+        }
+        confirmLabel="Delete"
+        tone="danger"
+        busy={deleting}
+        onConfirm={deleteSelected}
+      />
 
       <ImportDialog open={importOpen} onOpenChange={setImportOpen} />
     </>

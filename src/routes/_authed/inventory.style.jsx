@@ -1,0 +1,703 @@
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, ExternalLink, Loader2, Plus, Trash2 } from "lucide-react";
+import ConfirmDialog from "@/components/mgmt/ConfirmDialog";
+import StockStepper from "@/components/mgmt/StockStepper";
+import { availableOf, fetchInventory, productStock, variantsFor } from "@/lib/db";
+import { buildGroups } from "@/lib/inventoryGroups";
+import { money } from "@/lib/format";
+import { isOpenHold } from "@/lib/holds";
+import { useAccess } from "@/lib/access";
+import { friendlyError, markStale } from "@/lib/sync";
+import { cn } from "@/lib/utils";
+import { CATEGORIES } from "@/lib/sizePresets";
+import {
+  addStyleColorway,
+  addStyleSize,
+  deleteProductsBulk,
+  deleteVariantsBulk,
+  setVariantQuantities,
+  updateStyleBulk,
+} from "@/lib/server-fns";
+
+export const Route = createFileRoute("/_authed/inventory/style")({
+  validateSearch: (search) => ({ id: typeof search.id === "string" ? search.id : "" }),
+  head: () => ({ meta: [{ title: "Manage style — MidMo Sneakers" }] }),
+  component: StylePage,
+});
+
+const inputClass =
+  "h-11 w-full min-w-0 rounded-xl border border-border bg-white px-3.5 text-[16px] sm:text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/15";
+const smallBtn =
+  "inline-flex h-9 items-center gap-1 rounded-lg border border-border bg-white px-3 text-xs font-semibold disabled:opacity-50";
+
+const styleKey = (p) =>
+  String(p?.name || "").trim().toLowerCase() + "|" + String(p?.brand || "").trim().toLowerCase();
+
+// Meetups that still point at any of these sizes, open or finished.
+function meetupsTouching(meetups, variantIds) {
+  const ids = new Set(variantIds);
+  const hit = (meetups ?? []).filter((m) => (m.items ?? []).some((i) => ids.has(i?.variant_id)));
+  return { open: hit.filter(isOpenHold).length, any: hit.length };
+}
+
+function StylePage() {
+  const { id } = Route.useSearch();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { profile } = useAccess();
+  const { data, isLoading } = useQuery({ queryKey: ["inventory"], queryFn: fetchInventory });
+  const [notice, setNotice] = useState("");
+
+  const products = data?.products ?? [];
+  const variants = data?.variants ?? [];
+  const meetups = data?.meetups ?? [];
+  const seed = products.find((p) => p.id === id);
+
+  const group = useMemo(() => {
+    if (!seed) return null;
+    const rows = products
+      .filter((p) => styleKey(p) === styleKey(seed))
+      .map((product) => {
+        const pv = variantsFor(variants, product.id);
+        const { available, onHand } = productStock(pv);
+        return { product, variants: pv, available, onHand };
+      });
+    return buildGroups(rows)[0] ?? null;
+  }, [products, variants, seed]);
+
+  const refresh = async () => {
+    markStale(queryClient, ["dashboard", "restock-needs"]);
+    await queryClient.invalidateQueries({ queryKey: ["inventory"] });
+  };
+
+  if (isLoading) return <div className="h-40 animate-pulse rounded-2xl bg-white" />;
+
+  if (!seed || !group) {
+    return (
+      <div className="rounded-2xl border border-border bg-white p-8 text-center">
+        <p className="text-sm font-semibold">This style is no longer in inventory.</p>
+        <Link to="/inventory" className="mt-4 inline-flex h-10 items-center rounded-full bg-primary px-5 text-sm font-semibold text-primary-foreground">
+          Back to inventory
+        </Link>
+      </div>
+    );
+  }
+
+  const members = products.filter((p) => styleKey(p) === styleKey(seed));
+  const memberIds = new Set(members.map((p) => p.id));
+  const styleVariants = variants.filter((v) => memberIds.has(v.product_id));
+  const sizeCount = styleVariants.length;
+
+  return (
+    <>
+      <div className="mb-4 flex items-center gap-3">
+        <Link to="/inventory" aria-label="Back to inventory" className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-border bg-white">
+          <ArrowLeft className="h-4 w-4" />
+        </Link>
+        <div className="min-w-0">
+          <h1 className="truncate text-[22px] font-extrabold tracking-tight">{group.name}</h1>
+          <p className="truncate text-sm text-muted-foreground">
+            {[group.brand, group.category].filter(Boolean).join(" · ")} · Manage style
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-4 gap-2">
+        <Stat label="Colors" value={group.colors.length} />
+        <Stat label="Sizes" value={sizeCount} />
+        <Stat label="Available" value={group.available} tone={group.available <= 0 ? "text-red-600" : ""} />
+        <Stat label="Reserved" value={group.reserved} tone={group.reserved > 0 ? "text-amber-600" : ""} />
+      </div>
+
+      {notice && (
+        <p className="mt-3 rounded-xl bg-primary/5 px-3 py-2 text-xs font-semibold text-primary">{notice}</p>
+      )}
+
+      <StyleDetails
+        key={styleKey(seed) + members.length}
+        seed={seed}
+        members={members}
+        canViewFinancials={profile.canViewFinancials}
+        onSaved={async (msg) => {
+          setNotice(msg);
+          await refresh();
+        }}
+      />
+
+      <ColorwayList
+        group={group}
+        meetups={meetups}
+        canDelete={profile.isOwner}
+        canViewFinancials={profile.canViewFinancials}
+        onChanged={refresh}
+        onNotice={setNotice}
+      />
+
+      <AddColorway seed={seed} onAdded={refresh} onNotice={setNotice} />
+
+      {profile.isOwner && (
+        <DeleteStyle
+          group={group}
+          members={members}
+          variants={styleVariants}
+          meetups={meetups}
+          onDeleted={() => navigate({ to: "/inventory" })}
+        />
+      )}
+    </>
+  );
+}
+
+function Stat({ label, value, tone }) {
+  return (
+    <div className="min-w-0 rounded-2xl border border-border bg-white px-2 py-2.5 text-center">
+      <p className={cn("text-lg font-extrabold tabular-nums", tone)}>{value}</p>
+      <p className="truncate text-[11px] font-semibold text-muted-foreground">{label}</p>
+    </div>
+  );
+}
+
+function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
+  const prices = [...new Set(members.map((p) => Number(p.price) || 0))];
+  const costs = [...new Set(members.map((p) => Number(p.cost) || 0))];
+  const vis = [...new Set(members.map((p) => (p.visibility === "hidden" ? "hidden" : "public")))];
+  const initial = {
+    name: seed.name || "",
+    brand: seed.brand || "",
+    category: seed.category || "Sneakers",
+    visibility: vis.length === 1 ? vis[0] : "",
+    price: prices.length === 1 ? String(prices[0]) : "",
+    cost: costs.length === 1 ? String(costs[0]) : "",
+  };
+  const [form, setForm] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
+
+  const save = async () => {
+    const patch = { product_id: seed.id };
+    if (form.name.trim() && form.name.trim() !== initial.name) patch.name = form.name.trim();
+    if (form.brand.trim() && form.brand.trim() !== initial.brand) patch.brand = form.brand.trim();
+    if (form.category && form.category !== initial.category) patch.category = form.category;
+    if (form.visibility && form.visibility !== initial.visibility) patch.visibility = form.visibility;
+    if (form.price !== "" && (initial.price === "" || Number(form.price) !== Number(initial.price))) patch.price = Number(form.price);
+    if (canViewFinancials && form.cost !== "" && (initial.cost === "" || Number(form.cost) !== Number(initial.cost))) {
+      patch.cost = Number(form.cost);
+    }
+    if (Object.keys(patch).length === 1) {
+      setError("Nothing changed yet.");
+      return;
+    }
+    if ([patch.price, patch.cost].some((n) => n !== undefined && (Number.isNaN(n) || n < 0))) {
+      setError("Price and cost must be 0 or more.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const res = await updateStyleBulk({ data: patch });
+      await onSaved("Saved to " + res.updated + " colorway" + (res.updated === 1 ? "" : "s") + ".");
+    } catch (err) {
+      setError(friendlyError(err, "Could not save the style."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const categories = CATEGORIES.includes(form.category) ? CATEGORIES : [...CATEGORIES, form.category];
+
+  return (
+    <section className="mt-3 rounded-2xl border border-border bg-white p-3.5">
+      <h2 className="text-sm font-bold">Style details</h2>
+      <p className="mt-0.5 text-xs text-muted-foreground">
+        Changes here apply to all {members.length} colorway{members.length === 1 ? "" : "s"} of this style.
+      </p>
+      <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <Field label="Style name">
+          <input value={form.name} onChange={set("name")} className={inputClass} />
+        </Field>
+        <Field label="Brand">
+          <input value={form.brand} onChange={set("brand")} className={inputClass} />
+        </Field>
+        <Field label="Category">
+          <select value={form.category} onChange={set("category")} className={inputClass}>
+            {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </Field>
+        <Field label="Visibility">
+          <select value={form.visibility} onChange={set("visibility")} className={inputClass}>
+            {form.visibility === "" && <option value="">Mixed</option>}
+            <option value="public">Public</option>
+            <option value="hidden">Hidden</option>
+          </select>
+        </Field>
+        <Field label={prices.length === 1 ? "Price (all colorways)" : "Price (mixed: " + prices.map(money).join(", ") + ")"}>
+          <input value={form.price} onChange={set("price")} inputMode="decimal" placeholder="Leave blank to keep" className={inputClass} />
+        </Field>
+        {canViewFinancials && (
+          <Field label={costs.length === 1 ? "Cost (all colorways)" : "Cost (mixed)"}>
+            <input value={form.cost} onChange={set("cost")} inputMode="decimal" placeholder="Leave blank to keep" className={inputClass} />
+          </Field>
+        )}
+      </div>
+      {error && <p className="mt-2 text-xs font-medium text-red-600">{error}</p>}
+      <button
+        type="button"
+        onClick={save}
+        disabled={busy}
+        className="mt-3 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-primary px-5 text-sm font-semibold text-primary-foreground disabled:opacity-60"
+      >
+        {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+        Save to all colorways
+      </button>
+    </section>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <label className="block min-w-0">
+      <span className="mb-1 block truncate text-xs font-semibold">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function ColorwayList({ group, meetups, canDelete, canViewFinancials, onChanged, onNotice }) {
+  const [selecting, setSelecting] = useState(false);
+  const [picked, setPicked] = useState(() => new Set());
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  // One entry per colorway record. Normally a color is one product; if older
+  // duplicates are still split, each record is listed so it can be managed.
+  const colorways = group.colors.flatMap((color) => {
+    const byProduct = new Map();
+    if (color.product) byProduct.set(color.product.id, { product: color.product, label: color.label, sizes: [] });
+    for (const entry of color.sizes) {
+      const pid = entry.product.id;
+      if (!byProduct.has(pid)) byProduct.set(pid, { product: entry.product, label: color.label, sizes: [] });
+      byProduct.get(pid).sizes.push(entry.variant);
+    }
+    return [...byProduct.values()];
+  });
+
+  const pickedList = colorways.filter((c) => picked.has(c.product.id));
+  const pickedSizes = pickedList.flatMap((c) => c.sizes);
+  const holds = meetupsTouching(meetups, pickedSizes.map((v) => v.id));
+  const allPicked = colorways.length > 0 && pickedList.length === colorways.length;
+
+  const toggle = (pid) =>
+    setPicked((cur) => {
+      const next = new Set(cur);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+
+  const removePicked = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await deleteProductsBulk({ data: { ids: pickedList.map((c) => c.product.id) } });
+      setConfirm(false);
+      setPicked(new Set());
+      setSelecting(false);
+      onNotice("Deleted " + res.colorways + " colorway" + (res.colorways === 1 ? "" : "s") + " (" + res.sizes + " sizes).");
+      await onChanged();
+    } catch (err) {
+      setError(friendlyError(err, "Could not delete those colorways."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="mt-3">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h2 className="text-sm font-bold">Colorways & sizes</h2>
+        {canDelete && colorways.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setSelecting((v) => !v);
+              setPicked(new Set());
+            }}
+            className={smallBtn}
+          >
+            {selecting ? "Done" : "Select"}
+          </button>
+        )}
+      </div>
+
+      {selecting && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-xl border border-border bg-white p-2">
+          <button
+            type="button"
+            onClick={() => setPicked(allPicked ? new Set() : new Set(colorways.map((c) => c.product.id)))}
+            className={smallBtn}
+          >
+            {allPicked ? "Clear" : "Select all"}
+          </button>
+          <span className="text-xs font-semibold text-muted-foreground">{pickedList.length} selected</span>
+          <button
+            type="button"
+            disabled={pickedList.length === 0}
+            onClick={() => setConfirm(true)}
+            className="ml-auto inline-flex h-9 items-center gap-1 rounded-lg bg-red-600 px-3 text-xs font-semibold text-white disabled:opacity-40"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> Delete selected
+          </button>
+        </div>
+      )}
+
+      <div className="space-y-2">
+        {colorways.map((c) => (
+          <ColorwayCard
+            key={c.product.id}
+            colorway={c}
+            selecting={selecting}
+            checked={picked.has(c.product.id)}
+            onToggle={() => toggle(c.product.id)}
+            canViewFinancials={canViewFinancials}
+            onChanged={onChanged}
+            onNotice={onNotice}
+          />
+        ))}
+      </div>
+
+      <ConfirmDialog
+        open={confirm}
+        onOpenChange={setConfirm}
+        title={"Delete " + pickedList.length + " colorway" + (pickedList.length === 1 ? "" : "s") + "?"}
+        description={
+          "This removes " + pickedList.length + " colorway" + (pickedList.length === 1 ? "" : "s") + " and " +
+          pickedSizes.length + " size" + (pickedSizes.length === 1 ? "" : "s") + " from inventory. Past sales keep their own records." +
+          (holds.open > 0 ? " Warning: " + holds.open + " active meetup" + (holds.open === 1 ? " still holds" : "s still hold") + " items from these colorways." : "")
+        }
+        confirmLabel="Delete"
+        tone="danger"
+        busy={busy}
+        onConfirm={removePicked}
+      />
+      {error && <p className="mt-2 text-xs font-medium text-red-600">{error}</p>}
+    </section>
+  );
+}
+
+function ColorwayCard({ colorway, selecting, checked, onToggle, canViewFinancials, onChanged, onNotice }) {
+  const { product, label, sizes } = colorway;
+  const available = sizes.reduce((s, v) => s + availableOf(v), 0);
+  const reserved = sizes.reduce((s, v) => s + (Number(v.reserved) || 0), 0);
+  const onHand = sizes.reduce((s, v) => s + (Number(v.quantity) || 0), 0);
+  const emptySizes = sizes.filter((v) => (Number(v.quantity) || 0) === 0 && !(Number(v.reserved) > 0));
+  const [addingSize, setAddingSize] = useState(false);
+  const [newSize, setNewSize] = useState("");
+  const [newQty, setNewQty] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [zeroAsk, setZeroAsk] = useState(false);
+  const [emptyAsk, setEmptyAsk] = useState(false);
+
+  const run = async (fn, failMsg) => {
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+      await onChanged();
+    } catch (err) {
+      setError(friendlyError(err, failMsg));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const zeroOut = () =>
+    run(async () => {
+      const items = sizes.filter((v) => (Number(v.quantity) || 0) > 0).map((v) => ({ variant_id: v.id, quantity: 0 }));
+      if (items.length) await setVariantQuantities({ data: { items } });
+      setZeroAsk(false);
+      onNotice(label + " zeroed out.");
+    }, "Could not zero out that colorway.");
+
+  const removeEmpty = () =>
+    run(async () => {
+      const res = await deleteVariantsBulk({ data: { ids: emptySizes.map((v) => v.id) } });
+      setEmptyAsk(false);
+      onNotice("Removed " + res.deleted + " empty size" + (res.deleted === 1 ? "" : "s") + ".");
+    }, "Could not remove those sizes.");
+
+  const addSize = () =>
+    run(async () => {
+      if (!newSize.trim()) throw new Error("Type a size first.");
+      await addStyleSize({ data: { product_id: product.id, size: newSize.trim(), quantity: Number(newQty) || 0 } });
+      setNewSize("");
+      setNewQty("");
+      setAddingSize(false);
+    }, "Could not add that size.");
+
+  return (
+    <div className={cn("rounded-2xl border bg-white", checked ? "border-primary ring-2 ring-primary/20" : "border-border")}>
+      <div className="flex items-center gap-2.5 px-3 pt-3">
+        {selecting && (
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={onToggle}
+            aria-label={"Select " + label}
+            className="h-6 w-6 shrink-0 accent-[hsl(var(--primary))]"
+          />
+        )}
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-semibold">{label}</p>
+          <p className="truncate text-xs text-muted-foreground">
+            {money(product.price)}
+            {canViewFinancials && <> · Cost {money(product.cost)}</>}
+            {" · "}
+            <span className={cn("font-semibold", available <= 0 ? "text-red-600" : "text-foreground")}>{available} available</span>
+            {reserved > 0 && <span className="font-semibold text-amber-600"> · {reserved} reserved</span>}
+          </p>
+        </div>
+        <Link
+          to="/inventory/$productId"
+          params={{ productId: product.id }}
+          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-border px-2.5 text-[11px] font-semibold text-primary"
+        >
+          Open <ExternalLink className="h-3 w-3" />
+        </Link>
+      </div>
+
+      <ul className="mt-2 divide-y divide-border border-t border-border">
+        {sizes.length === 0 ? (
+          <li className="px-3 py-2 text-xs text-muted-foreground">No sizes yet.</li>
+        ) : (
+          sizes.map((v) => {
+            const left = availableOf(v);
+            const res = Number(v.reserved) || 0;
+            return (
+              <li key={v.id} className="px-3 py-2">
+                <div className="flex items-center justify-between gap-2 text-sm">
+                  <span className="min-w-0 truncate">
+                    Size {v.size}
+                    {left <= 0 && <span className="ml-1.5 text-[11px] font-semibold text-red-600">out</span>}
+                  </span>
+                  <span className="shrink-0 text-[11px] font-semibold text-muted-foreground">
+                    {left} left{res > 0 ? " · " + res + " reserved" : ""}
+                  </span>
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <StockStepper variant={v} />
+                  {(Number(v.quantity) || 0) > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        run(async () => {
+                          await setVariantQuantities({ data: { items: [{ variant_id: v.id, quantity: 0 }] } });
+                        }, "Could not zero out that size.")
+                      }
+                      aria-label={"Zero out size " + v.size}
+                      className="ml-auto h-8 rounded-lg px-2 text-[11px] font-semibold text-muted-foreground disabled:opacity-40"
+                    >
+                      Zero
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })
+        )}
+      </ul>
+
+      <div className="flex flex-wrap items-center gap-2 border-t border-border px-3 py-2">
+        <button type="button" onClick={() => setAddingSize((v) => !v)} className={smallBtn}>
+          <Plus className="h-3 w-3" /> Add size
+        </button>
+        {onHand > 0 && (
+          <button type="button" onClick={() => setZeroAsk(true)} disabled={busy} className={smallBtn}>
+            Zero out
+          </button>
+        )}
+        {emptySizes.length > 0 && (
+          <button type="button" onClick={() => setEmptyAsk(true)} disabled={busy} className={cn(smallBtn, "text-muted-foreground")}>
+            <Trash2 className="h-3 w-3" /> Remove {emptySizes.length} empty size{emptySizes.length === 1 ? "" : "s"}
+          </button>
+        )}
+      </div>
+
+      {addingSize && (
+        <div className="flex items-center gap-2 border-t border-border px-3 py-2">
+          <input
+            value={newSize}
+            onChange={(e) => setNewSize(e.target.value)}
+            placeholder="Size"
+            aria-label="New size"
+            className="h-10 w-20 min-w-0 rounded-lg border border-border px-2.5 text-[16px] sm:text-sm"
+          />
+          <input
+            value={newQty}
+            onChange={(e) => setNewQty(e.target.value.replace(/[^0-9]/g, ""))}
+            placeholder="Qty"
+            inputMode="numeric"
+            aria-label="Quantity for new size"
+            className="h-10 w-16 min-w-0 rounded-lg border border-border px-2.5 text-[16px] sm:text-sm"
+          />
+          <button type="button" onClick={addSize} disabled={busy} className="h-10 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground disabled:opacity-50">
+            Add
+          </button>
+        </div>
+      )}
+      {error && <p className="px-3 pb-2 text-xs font-medium text-red-600">{error}</p>}
+
+      <ConfirmDialog
+        open={zeroAsk}
+        onOpenChange={setZeroAsk}
+        title={"Zero out " + label + "?"}
+        description={"Every size of " + label + " goes to 0 on hand." + (reserved > 0 ? " " + reserved + " reserved for meetups stay reserved." : "")}
+        confirmLabel="Zero out"
+        tone="danger"
+        busy={busy}
+        onConfirm={zeroOut}
+      />
+      <ConfirmDialog
+        open={emptyAsk}
+        onOpenChange={setEmptyAsk}
+        title="Remove empty sizes?"
+        description={emptySizes.length + " size" + (emptySizes.length === 1 ? "" : "s") + " of " + label + " with 0 on hand and 0 reserved will be removed. Past sales keep their own records."}
+        confirmLabel="Remove sizes"
+        tone="danger"
+        busy={busy}
+        onConfirm={removeEmpty}
+      />
+    </div>
+  );
+}
+
+function AddColorway({ seed, onAdded, onNotice }) {
+  const [open, setOpen] = useState(false);
+  const [color, setColor] = useState("");
+  const [sizes, setSizes] = useState("");
+  const [qty, setQty] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const add = async () => {
+    if (!color.trim()) {
+      setError("Type the color name first.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const list = sizes
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((size) => ({ size, quantity: Number(qty) || 0 }));
+      await addStyleColorway({ data: { product_id: seed.id, color: color.trim(), sizes: list } });
+      onNotice("Added " + color.trim() + ".");
+      setColor("");
+      setSizes("");
+      setQty("");
+      setOpen(false);
+      await onAdded();
+    } catch (err) {
+      setError(friendlyError(err, "Could not add that colorway."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!open) {
+    return (
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className="mt-3 inline-flex h-11 w-full items-center justify-center gap-1.5 rounded-full border border-primary/30 bg-primary/5 text-sm font-semibold text-primary"
+      >
+        <Plus className="h-4 w-4" /> Add color
+      </button>
+    );
+  }
+
+  return (
+    <section className="mt-3 rounded-2xl border border-border bg-white p-3.5">
+      <h2 className="text-sm font-bold">Add color to {seed.name}</h2>
+      <p className="mt-0.5 text-xs text-muted-foreground">Copies the brand, category, model and price of this style.</p>
+      <div className="mt-3 space-y-2.5">
+        <Field label="Color name">
+          <input value={color} onChange={(e) => setColor(e.target.value)} placeholder="Black" className={inputClass} />
+        </Field>
+        <div className="grid grid-cols-[minmax(0,1fr)_5rem] gap-2">
+          <Field label="Sizes (optional)">
+            <input value={sizes} onChange={(e) => setSizes(e.target.value)} placeholder="S, M, L, XL" className={inputClass} />
+          </Field>
+          <Field label="Qty each">
+            <input value={qty} onChange={(e) => setQty(e.target.value.replace(/[^0-9]/g, ""))} inputMode="numeric" placeholder="0" className={inputClass} />
+          </Field>
+        </div>
+      </div>
+      {error && <p className="mt-2 text-xs font-medium text-red-600">{error}</p>}
+      <div className="mt-3 flex gap-2">
+        <button type="button" onClick={() => setOpen(false)} className="h-11 flex-1 rounded-full border border-border text-sm font-semibold">
+          Cancel
+        </button>
+        <button type="button" onClick={add} disabled={busy} className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-full bg-primary text-sm font-semibold text-primary-foreground disabled:opacity-60">
+          {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+          Add color
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function DeleteStyle({ group, members, variants, meetups, onDeleted }) {
+  const [ask, setAsk] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const holds = meetupsTouching(meetups, variants.map((v) => v.id));
+
+  const remove = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await deleteProductsBulk({ data: { ids: members.map((p) => p.id) } });
+      setAsk(false);
+      await onDeleted();
+    } catch (err) {
+      setError(friendlyError(err, "Could not delete this style."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-6 text-center">
+      <button
+        type="button"
+        onClick={() => setAsk(true)}
+        className="inline-flex h-11 items-center gap-1.5 rounded-full border border-red-200 bg-white px-5 text-sm font-semibold text-red-600"
+      >
+        <Trash2 className="h-4 w-4" /> Delete entire style
+      </button>
+      {error && <p className="mt-2 text-xs font-medium text-red-600">{error}</p>}
+      <ConfirmDialog
+        open={ask}
+        onOpenChange={setAsk}
+        title={"Delete " + group.name + "?"}
+        description={
+          "This removes the whole style: " + members.length + " colorway" + (members.length === 1 ? "" : "s") + " and " +
+          variants.length + " size" + (variants.length === 1 ? "" : "s") + ". Past sales keep their own records." +
+          (holds.open > 0 ? " Warning: " + holds.open + " active meetup" + (holds.open === 1 ? " still holds" : "s still hold") + " items from this style." : "")
+        }
+        confirmLabel="Delete style"
+        tone="danger"
+        busy={busy}
+        onConfirm={remove}
+      />
+    </div>
+  );
+}

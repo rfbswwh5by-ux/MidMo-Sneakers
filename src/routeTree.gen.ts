@@ -20,6 +20,7 @@ import { Route as AuthedSettingsRouteImport } from './routes/_authed/settings'
 import { Route as AuthedInventoryIndexRouteImport } from './routes/_authed/inventory.index'
 import { Route as AuthedInventoryProductIdRouteImport } from './routes/_authed/inventory.$productId'
 import { Route as AuthedInventoryNewRouteImport } from './routes/_authed/inventory.new'
+import { Route as AuthedInventoryStyleRouteImport } from './routes/_authed/inventory.style'
 
 const AuthedRoute = AuthedRouteImport.update({
   id: '/_authed',
@@ -76,6 +77,11 @@ const AuthedInventoryNewRoute = AuthedInventoryNewRouteImport.update({
   path: '/inventory/new',
   getParentRoute: () => AuthedRoute,
 } as any)
+const AuthedInventoryStyleRoute = AuthedInventoryStyleRouteImport.update({
+  id: '/inventory/style',
+  path: '/inventory/style',
+  getParentRoute: () => AuthedRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AuthedIndexRoute
@@ -87,6 +93,7 @@ export interface FileRoutesByFullPath {
   '/settings': typeof AuthedSettingsRoute
   '/inventory/$productId': typeof AuthedInventoryProductIdRoute
   '/inventory/new': typeof AuthedInventoryNewRoute
+  '/inventory/style': typeof AuthedInventoryStyleRoute
   '/inventory/': typeof AuthedInventoryIndexRoute
 }
 export interface FileRoutesByTo {
@@ -99,6 +106,7 @@ export interface FileRoutesByTo {
   '/': typeof AuthedIndexRoute
   '/inventory/$productId': typeof AuthedInventoryProductIdRoute
   '/inventory/new': typeof AuthedInventoryNewRoute
+  '/inventory/style': typeof AuthedInventoryStyleRoute
   '/inventory': typeof AuthedInventoryIndexRoute
 }
 export interface FileRoutesById {
@@ -113,6 +121,7 @@ export interface FileRoutesById {
   '/_authed/': typeof AuthedIndexRoute
   '/_authed/inventory/$productId': typeof AuthedInventoryProductIdRoute
   '/_authed/inventory/new': typeof AuthedInventoryNewRoute
+  '/_authed/inventory/style': typeof AuthedInventoryStyleRoute
   '/_authed/inventory/': typeof AuthedInventoryIndexRoute
 }
 export interface FileRouteTypes {
@@ -127,6 +136,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/inventory/$productId'
     | '/inventory/new'
+    | '/inventory/style'
     | '/inventory/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -139,6 +149,7 @@ export interface FileRouteTypes {
     | '/'
     | '/inventory/$productId'
     | '/inventory/new'
+    | '/inventory/style'
     | '/inventory'
   id:
     | '__root__'
@@ -152,6 +163,7 @@ export interface FileRouteTypes {
     | '/_authed/'
     | '/_authed/inventory/$productId'
     | '/_authed/inventory/new'
+    | '/_authed/inventory/style'
     | '/_authed/inventory/'
   fileRoutesById: FileRoutesById
 }
@@ -238,6 +250,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedInventoryNewRouteImport
       parentRoute: typeof AuthedRoute
     }
+    '/_authed/inventory/style': {
+      id: '/_authed/inventory/style'
+      path: '/inventory/style'
+      fullPath: '/inventory/style'
+      preLoaderRoute: typeof AuthedInventoryStyleRouteImport
+      parentRoute: typeof AuthedRoute
+    }
   }
 }
 
@@ -251,6 +270,7 @@ interface AuthedRouteChildren {
   AuthedIndexRoute: typeof AuthedIndexRoute
   AuthedInventoryProductIdRoute: typeof AuthedInventoryProductIdRoute
   AuthedInventoryNewRoute: typeof AuthedInventoryNewRoute
+  AuthedInventoryStyleRoute: typeof AuthedInventoryStyleRoute
   AuthedInventoryIndexRoute: typeof AuthedInventoryIndexRoute
 }
 
@@ -264,6 +284,7 @@ const AuthedRouteChildren: AuthedRouteChildren = {
   AuthedIndexRoute: AuthedIndexRoute,
   AuthedInventoryProductIdRoute: AuthedInventoryProductIdRoute,
   AuthedInventoryNewRoute: AuthedInventoryNewRoute,
+  AuthedInventoryStyleRoute: AuthedInventoryStyleRoute,
   AuthedInventoryIndexRoute: AuthedInventoryIndexRoute,
 }
 

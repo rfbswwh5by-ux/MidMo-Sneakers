@@ -13,7 +13,7 @@ import StatusPill from "@/components/shared/StatusPill";
 import ConfirmDialog from "@/components/mgmt/ConfirmDialog";
 import EditSaleDialog from "@/components/mgmt/EditSaleDialog";
 import { formatDate, formatTime, money } from "@/lib/format";
-import { cancelOrder, deleteOrder, markOrderPaid, reverseOrder, reverseSale } from "@/lib/server-fns";
+import { cancelOrder, deleteOrder, deleteReversedOrder, markOrderPaid, reverseOrder, reverseSale } from "@/lib/server-fns";
 import { friendlyError, markStale } from "@/lib/sync";
 import { cn } from "@/lib/utils";
 
@@ -109,6 +109,26 @@ export default function OrderDetailDialog({ order, onOpenChange, canReverse, can
     } catch (err) {
       queryClient.setQueryData(["sales"], snapshot);
       toast.error(friendlyError(err, "Could not delete this sale."));
+    }
+  };
+
+  const removeReversed = async () => {
+    const orderId = first.order_id || "";
+    const ids = new Set(order.sales.map((sale) => sale.id));
+    const snapshot = queryClient.getQueryData(["sales"]);
+    setError("");
+    setConfirm("");
+    queryClient.setQueryData(["sales"], (current) =>
+      Array.isArray(current) ? current.filter((sale) => !ids.has(sale.id)) : current,
+    );
+    markStale(queryClient, ["dashboard", "reports", "activity", "meetups"]);
+    onOpenChange(false);
+    try {
+      await deleteReversedOrder({ data: { order_id: orderId, sale_id: first.id } });
+      queryClient.invalidateQueries({ queryKey: ["sales"] });
+    } catch (err) {
+      queryClient.setQueryData(["sales"], snapshot);
+      toast.error(friendlyError(err, "Could not delete this reversed order."));
     }
   };
 
@@ -261,6 +281,17 @@ export default function OrderDetailDialog({ order, onOpenChange, canReverse, can
             </div>
           )}
 
+          {canReverse && active.length === 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirm("delete-reversed")}
+              disabled={Boolean(busy)}
+              className="inline-flex h-11 w-full items-center justify-center gap-1.5 rounded-full border border-red-200 bg-red-50 text-sm font-semibold text-red-700 disabled:opacity-60"
+            >
+              <Trash2 className="h-4 w-4" /> Delete reversed order
+            </button>
+          )}
+
           {error && <p className="text-xs font-medium text-red-600">{error}</p>}
 
           {mode && (
@@ -353,16 +384,26 @@ export default function OrderDetailDialog({ order, onOpenChange, canReverse, can
       <ConfirmDialog
         open={Boolean(confirm)}
         onOpenChange={(open) => !open && setConfirm("")}
-        title={confirm === "delete" ? "Delete this sale?" : "Cancel this sale and release the hold?"}
+        title={
+          confirm === "delete-reversed"
+            ? "Delete this reversed order?"
+            : confirm === "delete"
+              ? "Delete this sale?"
+              : "Cancel this sale and release the hold?"
+        }
         description={
-          confirm === "delete"
+          confirm === "delete-reversed"
+            ? "This permanently removes the reversed order from your Sales history. Its items were already put back into stock when it was reversed, so inventory does not change. Any meetup still linked to it is kept and simply unlinked."
+            : confirm === "delete"
             ? "The items go back into stock and the order is removed. The linked meetup is canceled too."
             : "The items go back into stock, the order is marked reversed, and the linked meetup is canceled so nothing stays reserved."
         }
-        confirmLabel={confirm === "delete" ? "Delete" : "Cancel sale"}
+        confirmLabel={confirm === "cancel" ? "Cancel sale" : "Delete"}
         tone="danger"
         busy={Boolean(busy)}
-        onConfirm={() => (confirm === "delete" ? removeOrder() : cancelAndRelease())}
+        onConfirm={() =>
+          confirm === "delete-reversed" ? removeReversed() : confirm === "delete" ? removeOrder() : cancelAndRelease()
+        }
       />
     </>
   );

@@ -516,6 +516,59 @@ export const deleteOrder = createServerFn({ method: "POST" })
     return releaseOrder(svc, data.order_id, "Deleted", context.user, { remove: true });
   });
 
+// Removes a fully reversed order from Sales history. Reversing already put the
+// stock back, so this only deletes the reversed Sale rows and never touches
+// inventory. Orders that still have an active item are refused, so a live sale
+// or a pending hold can never be wiped through this.
+export const deleteReversedOrder = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ order_id: z.string().optional(), sale_id: z.string().optional() }))
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can delete a reversed order.");
+    const client = svc;
+    const orderId = String(data.order_id || "").trim();
+    let sales = [];
+    if (orderId) {
+      sales = arr(await client.entities.Sale.filter({ order_id: orderId }, { limit: 100 }));
+    } else if (data.sale_id) {
+      // Older single-item sales may have no order id; delete just that row.
+      const sale = await client.entities.Sale.get(data.sale_id).catch(() => null);
+      if (sale && !sale.order_id) sales = [sale];
+    }
+    if (sales.length === 0) throw new Error("That order no longer exists.");
+    if (sales.some((sale) => sale.status !== "reversed")) {
+      throw new Error("Only a fully reversed order can be deleted here. Reverse it first.");
+    }
+
+    const ids = sales.map((sale) => sale.id);
+    await client.entities.Sale.deleteMany({ id: { $in: ids } });
+
+    // A fully reversed order normally already let go of its meetup. If one
+    // still points here, unlink it without changing its status or stock.
+    let unlinked = 0;
+    if (orderId) {
+      const meetups = arr(await client.entities.Meetup.filter({ sale_order_id: orderId }, { limit: 5 }));
+      for (const meetup of meetups) {
+        await client.entities.Meetup.update(meetup.id, { sale_order_id: "" });
+        unlinked += 1;
+      }
+    }
+
+    const names = [...new Set(sales.map((sale) => sale.product_name).filter(Boolean))].join(", ");
+    await logActivity(
+      client,
+      context.user,
+      "Reversed order deleted",
+      "Sale",
+      orderId || ids[0],
+      [sales[0].customer_name || "Walk-in", sales.length + " item" + (sales.length === 1 ? "" : "s"), names]
+        .filter(Boolean)
+        .join(" · ") + (unlinked ? " · unlinked " + unlinked + " meetup" : ""),
+    );
+    return { deleted: ids.length, unlinked };
+  });
+
 export const saveProduct = createServerFn({ method: "POST" })
   .middleware([requireAccess])
   .validator(
@@ -1691,4 +1744,262 @@ export const updateOrder = createServerFn({ method: "POST" })
 
     await logActivity(client, context.user, "Sale edited", "Sale", data.order_id, Object.keys(shared).join(", "));
     return { ok: true };
+  });
+// ---------------------------------------------------------------------------
+// Whole-style management and fast bulk deletes.
+
+const styleKeyOf = (product) => [norm(product?.name), norm(product?.brand)].join("|");
+const idList = z.array(z.string().min(1)).min(1).max(5000);
+
+async function loadProductsByIds(client, ids) {
+  const unique = [...new Set(ids)];
+  return arr(await client.entities.Product.filter({ id: { $in: unique } }, { limit: 5000 }));
+}
+
+async function loadVariantsOf(client, productIds) {
+  if (!productIds.length) return [];
+  return arr(await client.entities.ProductVariant.filter({ product_id: { $in: productIds } }, { limit: 20000 }));
+}
+
+// Every colorway of one style (same name + brand), found from any one of them.
+async function styleMembers(client, productId) {
+  const seed = await client.entities.Product.get(productId).catch(() => null);
+  if (!seed) throw new Error("That style is no longer in inventory.");
+  const key = styleKeyOf(seed);
+  const all = arr(await client.entities.Product.list({ limit: 5000 }));
+  return { seed, members: all.filter((p) => styleKeyOf(p) === key) };
+}
+
+// Changes style-wide details on every colorway of a style in one statement.
+export const updateStyleBulk = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      product_id: z.string().min(1),
+      name: z.string().trim().min(1).optional(),
+      brand: z.string().trim().min(1).optional(),
+      category: z.string().trim().min(1).optional(),
+      visibility: z.enum(["public", "hidden"]).optional(),
+      price: z.coerce.number().min(0).optional(),
+      cost: z.coerce.number().min(0).optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    const client = svc;
+    const { members } = await styleMembers(client, data.product_id);
+    const patch = {};
+    for (const field of ["name", "brand", "category", "visibility", "price"]) {
+      if (data[field] !== undefined) patch[field] = data[field];
+    }
+    // Cost is a financial field: anyone without financial access can neither
+    // see it nor change it, whatever the request contains.
+    if (data.cost !== undefined && profile.canViewFinancials) patch.cost = data.cost;
+    if (Object.keys(patch).length === 0) return { updated: 0 };
+    const ids = members.map((p) => p.id);
+    const res = await client.entities.Product.updateMany({ id: { $in: ids } }, { $set: patch });
+    await logActivity(
+      client,
+      context.user,
+      "Style updated",
+      "Product",
+      data.product_id,
+      (members[0]?.name || "Style") + " · " + ids.length + " colorways · " + Object.entries(patch)
+        .map(([k, v]) => k + ": " + v)
+        .join(", "),
+    );
+    return { updated: res.updated, ids };
+  });
+
+// Sets exact on-hand counts for several sizes at once (typed quantities and
+// "Zero out").
+export const setVariantQuantities = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      items: z.array(z.object({ variant_id: z.string().min(1), quantity: z.coerce.number().int().min(0).max(100000) })).min(1).max(2000),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const wanted = new Map(data.items.map((item) => [item.variant_id, item.quantity]));
+    const variants = arr(
+      await client.entities.ProductVariant.filter({ id: { $in: [...wanted.keys()] } }, { limit: 5000 }),
+    );
+    let changed = 0;
+    const touched = new Set();
+    for (const variant of variants) {
+      const next = wanted.get(variant.id);
+      const before = Number(variant.quantity) || 0;
+      if (next === undefined || next === before) continue;
+      const patch = { quantity: next };
+      if (next > 0 && variant.ignore_low_stock) patch.ignore_low_stock = false;
+      await client.entities.ProductVariant.update(variant.id, patch);
+      changed += 1;
+      touched.add(variant.product_id);
+    }
+    if (touched.size) {
+      const holds = await loadHolds(client);
+      for (const productId of touched) await recomputeProduct(client, productId, holds);
+      await logActivity(
+        client,
+        context.user,
+        "Stock adjusted",
+        "ProductVariant",
+        "",
+        changed + (changed === 1 ? " size" : " sizes") + " set from the style view",
+      );
+    }
+    return { changed };
+  });
+
+// Adds another colorway to a style, copying the style's details (and cost)
+// from an existing colorway so nothing has to be typed twice.
+export const addStyleColorway = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      product_id: z.string().min(1),
+      color: z.string().trim().min(1).max(200),
+      price: z.coerce.number().min(0).optional(),
+      sizes: z
+        .array(z.object({ size: z.string().trim().min(1).max(40), quantity: z.coerce.number().int().min(0).max(100000) }))
+        .max(100)
+        .optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const { seed, members } = await styleMembers(client, data.product_id);
+    const memberIds = members.map((p) => p.id);
+    const existingVariants = await loadVariantsOf(client, memberIds);
+    const taken = new Set([...members.map((p) => norm(p.color)), ...existingVariants.map((v) => norm(v.color))]);
+    if (taken.has(norm(data.color))) throw new Error(seed.name + ' already has a "' + data.color + '" colorway.');
+
+    const sizes = [];
+    for (const entry of data.sizes ?? []) {
+      if (!sizes.some((s) => norm(s.size) === norm(entry.size))) sizes.push(entry);
+    }
+    const onHand = sizes.reduce((s, x) => s + (Number(x.quantity) || 0), 0);
+    const product = await client.entities.Product.create({
+      name: seed.name,
+      brand: seed.brand,
+      category: seed.category || "Sneakers",
+      model: seed.model || "",
+      color: data.color,
+      condition: seed.condition || "",
+      description: "",
+      sku: "",
+      cost: Number(seed.cost) || 0,
+      price: data.price ?? (Number(seed.price) || 0),
+      visibility: seed.visibility === "hidden" ? "hidden" : "public",
+      images: [],
+      availability: onHand > 0 ? "available" : "sold",
+    });
+    for (const entry of sizes) {
+      await client.entities.ProductVariant.create({
+        product_id: product.id,
+        size: entry.size,
+        color: data.color,
+        sku: "",
+        quantity: Number(entry.quantity) || 0,
+        sold: 0,
+      });
+    }
+    await logActivity(client, context.user, "Product added", "Product", product.id, seed.name + " · " + seed.brand + " · " + data.color);
+    return { id: product.id };
+  });
+
+// Adds one size to a colorway.
+export const addStyleSize = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      product_id: z.string().min(1),
+      size: z.string().trim().min(1).max(40),
+      quantity: z.coerce.number().int().min(0).max(100000).optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const product = await client.entities.Product.get(data.product_id).catch(() => null);
+    if (!product) throw new Error("That colorway is no longer in inventory.");
+    const existing = arr(await client.entities.ProductVariant.filter({ product_id: product.id }, { limit: 500 }));
+    if (existing.some((v) => norm(v.size) === norm(data.size))) {
+      throw new Error(product.name + " · " + (product.color || "Default") + " already has size " + data.size + ".");
+    }
+    const variant = await client.entities.ProductVariant.create({
+      product_id: product.id,
+      size: data.size,
+      color: product.color || existing[0]?.color || "",
+      sku: "",
+      quantity: Number(data.quantity) || 0,
+      sold: 0,
+    });
+    await recomputeProduct(client, product.id);
+    await logActivity(client, context.user, "Size added", "ProductVariant", variant.id, product.name + " · size " + data.size);
+    return { id: variant.id };
+  });
+
+// Deletes many colorways (and all their sizes) with two set-based statements,
+// exactly like deleteProduct does one at a time: owner only, and sales and
+// meetups keep their own records.
+export const deleteProductsBulk = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ ids: idList }))
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can delete products.");
+    const client = svc;
+    const products = await loadProductsByIds(client, data.ids);
+    if (!products.length) return { colorways: 0, sizes: 0, styles: 0 };
+    const ids = products.map((p) => p.id);
+    const variants = await loadVariantsOf(client, ids);
+    await client.entities.ProductVariant.deleteMany({ product_id: { $in: ids } });
+    await client.entities.Product.deleteMany({ id: { $in: ids } });
+    const styles = new Set(products.map(styleKeyOf)).size;
+    const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+    await logActivity(
+      client,
+      context.user,
+      "Bulk inventory deleted",
+      "Product",
+      "",
+      "Deleted " + plural(ids.length, "colorway") + " (" + plural(variants.length, "size") + ") across " + plural(styles, "style"),
+    );
+    return { colorways: ids.length, sizes: variants.length, styles };
+  });
+
+// Removes several sizes at once. Same rule as removing one size: only a size
+// with 0 on hand and 0 reserved can go.
+export const deleteVariantsBulk = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ ids: idList }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const variants = arr(
+      await client.entities.ProductVariant.filter({ id: { $in: [...new Set(data.ids)] } }, { limit: 5000 }),
+    );
+    if (!variants.length) return { deleted: 0, skipped: 0 };
+    const holds = await loadHolds(client);
+    const removable = variants.filter((v) => (Number(v.quantity) || 0) === 0 && !(holds.get(v.id) > 0));
+    if (removable.length) {
+      await client.entities.ProductVariant.deleteMany({ id: { $in: removable.map((v) => v.id) } });
+      for (const productId of new Set(removable.map((v) => v.product_id))) {
+        await recomputeProduct(client, productId, holds);
+      }
+      await logActivity(
+        client,
+        context.user,
+        "Sizes removed",
+        "ProductVariant",
+        "",
+        removable.length + " empty size" + (removable.length === 1 ? "" : "s") + " removed",
+      );
+    }
+    return { deleted: removable.length, skipped: variants.length - removable.length };
   });

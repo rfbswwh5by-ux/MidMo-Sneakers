@@ -15,7 +15,7 @@ import { formatDate, formatTime, money } from "@/lib/format";
 import { useAccess } from "@/lib/access";
 import { getSalesData } from "@/lib/data-fns";
 import { friendlyError, markStale } from "@/lib/sync";
-import { cancelOrder, deleteOrder, markOrderPaid } from "@/lib/server-fns";
+import { cancelOrder, deleteOrder, deleteReversedOrder, markOrderPaid } from "@/lib/server-fns";
 import { PAYMENT_METHODS } from "@/lib/paymentMethods";
 import { DATE_FIELD, DATE_INPUT } from "@/lib/inputClasses";
 import { cn } from "@/lib/utils";
@@ -143,6 +143,27 @@ function SalesPage() {
     } catch (err) {
       queryClient.setQueryData(["sales"], snapshot);
       toast.error(friendlyError(err, "Could not delete that sale."));
+    }
+  };
+
+  // Reversed orders already gave their stock back, so deleting one only removes
+  // it from history. The server refuses anything that is not fully reversed.
+  const removeReversed = async (order) => {
+    const orderId = order.sales[0].order_id || "";
+    const ids = new Set(order.sales.map((sale) => sale.id));
+    const snapshot = queryClient.getQueryData(["sales"]);
+    setError("");
+    setConfirm(null);
+    queryClient.setQueryData(["sales"], (current) =>
+      Array.isArray(current) ? current.filter((sale) => !ids.has(sale.id)) : current,
+    );
+    markStale(queryClient, ["dashboard", "reports", "activity", "meetups"]);
+    try {
+      await deleteReversedOrder({ data: { order_id: orderId, sale_id: order.sales[0].id } });
+      queryClient.invalidateQueries({ queryKey: ["sales"] });
+    } catch (err) {
+      queryClient.setQueryData(["sales"], snapshot);
+      toast.error(friendlyError(err, "Could not delete that reversed order."));
     }
   };
 
@@ -349,6 +370,19 @@ function SalesPage() {
                       )}
                     </div>
                   )}
+
+                  {order.active === 0 && profile.isOwner && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5 pl-1">
+                      <button
+                        type="button"
+                        onClick={() => setConfirm({ kind: "delete-reversed", order })}
+                        disabled={Boolean(busy)}
+                        className="inline-flex h-8 items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2.5 text-[11px] font-bold text-red-700 disabled:opacity-60"
+                      >
+                        <Trash2 className="h-3 w-3" /> Delete
+                      </button>
+                    </div>
+                  )}
                 </li>
               );
             })}
@@ -371,16 +405,30 @@ function SalesPage() {
       <ConfirmDialog
         open={Boolean(confirm)}
         onOpenChange={(open) => !open && setConfirm(null)}
-        title={confirm?.kind === "delete" ? "Delete this sale?" : "Cancel this sale and release the hold?"}
+        title={
+          confirm?.kind === "delete-reversed"
+            ? "Delete this reversed order?"
+            : confirm?.kind === "delete"
+              ? "Delete this sale?"
+              : "Cancel this sale and release the hold?"
+        }
         description={
-          confirm?.kind === "delete"
+          confirm?.kind === "delete-reversed"
+            ? "This permanently removes the reversed order from your Sales history. Its items were already put back into stock when it was reversed, so inventory does not change. Any meetup still linked to it is kept and simply unlinked."
+            : confirm?.kind === "delete"
             ? "The items go back into stock and the order disappears from Sales. The linked meetup is canceled too."
             : "The items go back into stock, the order is marked reversed, and the linked meetup is canceled so nothing stays reserved."
         }
-        confirmLabel={confirm?.kind === "delete" ? "Delete" : "Cancel sale"}
+        confirmLabel={confirm?.kind === "release" ? "Cancel sale" : "Delete"}
         tone="danger"
         busy={Boolean(busy)}
-        onConfirm={() => (confirm?.kind === "delete" ? remove(confirm.order) : release(confirm.order))}
+        onConfirm={() =>
+          confirm?.kind === "delete-reversed"
+            ? removeReversed(confirm.order)
+            : confirm?.kind === "delete"
+              ? remove(confirm.order)
+              : release(confirm.order)
+        }
       />
     </>
   );
