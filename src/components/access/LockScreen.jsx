@@ -26,6 +26,15 @@ export default function LockScreen() {
       .catch(() => setState({ hasPeople: true }));
   }, []);
 
+  // Branding is locked to MidMo Sneakers.
+  const brandName = "MidMo Sneakers";
+
+  useEffect(() => {
+    if (typeof document !== "undefined" && brandName) {
+      document.title = brandName;
+    }
+  }, [brandName]);
+
   const onlyDigits = (value) => value.replace(/[^0-9]/g, "");
 
   // A rate limit is never the visitor's password being wrong.
@@ -114,7 +123,7 @@ export default function LockScreen() {
     <div className="grid min-h-[100dvh] place-items-center bg-muted/30 px-4">
       <div className="w-full max-w-sm rounded-3xl border border-border bg-white p-7 shadow-sm">
         <div className="flex flex-col items-center text-center">
-          <img src={LOGO_URL} alt="MidMo Sneakers" className="h-10 w-auto object-contain" />
+          <img src={LOGO_URL} alt={brandName} className="h-10 w-auto object-contain" data-testid="lockscreen-logo" />
           <p className="mt-3 text-xs font-semibold uppercase tracking-[0.2em] text-muted-foreground">Buy. Sell. Trade.</p>
         </div>
 

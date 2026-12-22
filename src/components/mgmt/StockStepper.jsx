@@ -9,7 +9,7 @@ import { friendlyError, markStale, patchVariants, queueWrite, withRetry } from "
 // single write instead of one request per tap.
 const BURST_MS = 650;
 
-export default function StockStepper({ variant }) {
+export default function StockStepper({ variant, onEnterNext }) {
   const queryClient = useQueryClient();
   const server = Number(variant.quantity) || 0;
   const [shown, setShown] = useState(server);
@@ -20,6 +20,10 @@ export default function StockStepper({ variant }) {
   const pending = useRef(0);
   const timer = useRef(null);
   const flight = useRef(false);
+  const suppressUndo = useRef(false);
+  const mounted = useRef(true);
+  const variantRef = useRef(variant);
+  variantRef.current = variant;
 
   useEffect(() => {
     if (pending.current === 0 && !flight.current) {
@@ -28,7 +32,25 @@ export default function StockStepper({ variant }) {
     }
   }, [server]);
 
-  useEffect(() => () => clearTimeout(timer.current), []);
+  // Flush any unsaved burst if the user navigates away within BURST_MS.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(timer.current);
+      const delta = pending.current;
+      if (delta && !flight.current) {
+        pending.current = 0;
+        const vid = variantRef.current.id;
+        queueWrite(() => withRetry(() => quickRestock({ data: { variant_id: vid, delta } })))
+          .then((res) => {
+            patchVariants(queryClient, { [vid]: { quantity: Number(res.quantity) || 0 } });
+            markStale(queryClient, ["dashboard", "restock-needs"]);
+          })
+          .catch(() => null);
+      }
+    };
+  }, [queryClient]);
 
   const schedule = () => {
     clearTimeout(timer.current);
@@ -40,46 +62,49 @@ export default function StockStepper({ variant }) {
     const delta = pending.current;
     if (!delta) return;
     pending.current = 0;
+    const isUndo = suppressUndo.current;
+    suppressUndo.current = false;
     flight.current = true;
-    setBusy(true);
-    setError("");
+    if (mounted.current) {
+      setBusy(true);
+      setError("");
+    }
     try {
-      // Queued so a run of taps on different sizes goes out one write at a time,
-      // and retried quietly if the server asks us to slow down.
       const res = await queueWrite(() =>
-        withRetry(() => quickRestock({ data: { variant_id: variant.id, delta } })),
+        withRetry(() => quickRestock({ data: { variant_id: variantRef.current.id, delta } })),
       );
-      // Only take the server's number when no newer tap is already waiting,
-      // otherwise the count would jump back under the user's thumb.
-      if (pending.current === 0) {
+      if (mounted.current && pending.current === 0) {
         shownRef.current = Number(res.quantity) || 0;
         setShown(shownRef.current);
       }
-      // This size is the only thing the tap changed, so it is patched in place
-      // instead of reloading the whole inventory.
-      patchVariants(queryClient, { [variant.id]: { quantity: Number(res.quantity) || 0 } });
+      patchVariants(queryClient, { [variantRef.current.id]: { quantity: Number(res.quantity) || 0 } });
       markStale(queryClient, ["dashboard", "restock-needs"]);
-      if (delta !== 0) showUndo(delta);
+      if (mounted.current && delta !== 0 && !isUndo) showUndo(delta);
     } catch (err) {
       pending.current = 0;
-      shownRef.current = Number(variant.quantity) || 0;
-      setShown(shownRef.current);
-      setError(friendlyError(err, "Could not change that stock."));
+      if (mounted.current) {
+        shownRef.current = Number(variantRef.current.quantity) || 0;
+        setShown(shownRef.current);
+        setError(friendlyError(err, "Could not change that stock."));
+      }
     } finally {
       flight.current = false;
-      setBusy(false);
-      if (pending.current) schedule();
+      if (mounted.current) {
+        setBusy(false);
+        if (pending.current) schedule();
+      }
     }
   };
 
-  // 5-second Undo: puts the size back by the opposite amount.
+  // 5-second Undo: puts the size back by the opposite amount without looping another Undo toast.
   const showUndo = (delta) => {
-    const label = "Size " + variant.size + ": " + (delta > 0 ? "+" : "") + delta + " (now " + shownRef.current + ")";
+    const label = "Size " + variantRef.current.size + ": " + (delta > 0 ? "+" : "") + delta + " (now " + shownRef.current + ")";
     toast(label, {
       duration: 5000,
       action: {
         label: "Undo",
         onClick: () => {
+          suppressUndo.current = true;
           pending.current -= delta;
           shownRef.current = Math.max(0, shownRef.current - delta);
           setShown(shownRef.current);
@@ -92,21 +117,27 @@ export default function StockStepper({ variant }) {
   const bump = (amount) => {
     const next = Math.max(0, shownRef.current + amount);
     if (next === shownRef.current) return;
+    suppressUndo.current = false;
     pending.current += next - shownRef.current;
     shownRef.current = next;
     setShown(next);
     schedule();
   };
 
-  const commit = (value) => {
+  const commit = (value, advance = false) => {
     const target = Math.max(0, Number(value) || 0);
     setDraft(null);
     const diff = target - shownRef.current;
-    if (diff === 0) return;
-    pending.current += diff;
-    shownRef.current = target;
-    setShown(target);
-    schedule();
+    if (diff !== 0) {
+      suppressUndo.current = false;
+      pending.current += diff;
+      shownRef.current = target;
+      setShown(target);
+      schedule();
+    }
+    if (advance && onEnterNext) {
+      requestAnimationFrame(() => onEnterNext());
+    }
   };
 
   return (
@@ -126,6 +157,7 @@ export default function StockStepper({ variant }) {
           {draft === null ? (
             <button
               type="button"
+              data-stock-qty={variant.id}
               onClick={() => setDraft(String(shown))}
               className="w-9 text-center text-xs font-bold tabular-nums"
               aria-label="Type the exact quantity"
@@ -137,9 +169,12 @@ export default function StockStepper({ variant }) {
               autoFocus
               value={draft}
               onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, ""))}
-              onBlur={() => commit(draft)}
+              onBlur={() => commit(draft, false)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") commit(draft);
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commit(draft, true);
+                }
                 if (e.key === "Escape") setDraft(null);
               }}
               inputMode="numeric"

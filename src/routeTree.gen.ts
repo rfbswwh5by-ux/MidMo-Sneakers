@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as AuthedRouteImport } from './routes/_authed'
 import { Route as AuthedIndexRouteImport } from './routes/_authed/index'
+import { Route as AuthedGuideRouteImport } from './routes/_authed/guide'
 import { Route as AuthedMeetupsRouteImport } from './routes/_authed/meetups'
 import { Route as AuthedPrepRouteImport } from './routes/_authed/prep'
 import { Route as AuthedReportsRouteImport } from './routes/_authed/reports'
@@ -29,6 +30,11 @@ const AuthedRoute = AuthedRouteImport.update({
 const AuthedIndexRoute = AuthedIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => AuthedRoute,
+} as any)
+const AuthedGuideRoute = AuthedGuideRouteImport.update({
+  id: '/guide',
+  path: '/guide',
   getParentRoute: () => AuthedRoute,
 } as any)
 const AuthedMeetupsRoute = AuthedMeetupsRouteImport.update({
@@ -85,6 +91,7 @@ const AuthedInventoryStyleRoute = AuthedInventoryStyleRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof AuthedIndexRoute
+  '/guide': typeof AuthedGuideRoute
   '/meetups': typeof AuthedMeetupsRoute
   '/prep': typeof AuthedPrepRoute
   '/reports': typeof AuthedReportsRoute
@@ -97,6 +104,7 @@ export interface FileRoutesByFullPath {
   '/inventory/': typeof AuthedInventoryIndexRoute
 }
 export interface FileRoutesByTo {
+  '/guide': typeof AuthedGuideRoute
   '/meetups': typeof AuthedMeetupsRoute
   '/prep': typeof AuthedPrepRoute
   '/reports': typeof AuthedReportsRoute
@@ -112,6 +120,7 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_authed': typeof AuthedRouteWithChildren
+  '/_authed/guide': typeof AuthedGuideRoute
   '/_authed/meetups': typeof AuthedMeetupsRoute
   '/_authed/prep': typeof AuthedPrepRoute
   '/_authed/reports': typeof AuthedReportsRoute
@@ -128,6 +137,7 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/guide'
     | '/meetups'
     | '/prep'
     | '/reports'
@@ -140,6 +150,7 @@ export interface FileRouteTypes {
     | '/inventory/'
   fileRoutesByTo: FileRoutesByTo
   to:
+    | '/guide'
     | '/meetups'
     | '/prep'
     | '/reports'
@@ -154,6 +165,7 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/_authed'
+    | '/_authed/guide'
     | '/_authed/meetups'
     | '/_authed/prep'
     | '/_authed/reports'
@@ -185,6 +197,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof AuthedIndexRouteImport
+      parentRoute: typeof AuthedRoute
+    }
+    '/_authed/guide': {
+      id: '/_authed/guide'
+      path: '/guide'
+      fullPath: '/guide'
+      preLoaderRoute: typeof AuthedGuideRouteImport
       parentRoute: typeof AuthedRoute
     }
     '/_authed/meetups': {
@@ -261,6 +280,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface AuthedRouteChildren {
+  AuthedGuideRoute: typeof AuthedGuideRoute
   AuthedMeetupsRoute: typeof AuthedMeetupsRoute
   AuthedPrepRoute: typeof AuthedPrepRoute
   AuthedReportsRoute: typeof AuthedReportsRoute
@@ -275,6 +295,7 @@ interface AuthedRouteChildren {
 }
 
 const AuthedRouteChildren: AuthedRouteChildren = {
+  AuthedGuideRoute: AuthedGuideRoute,
   AuthedMeetupsRoute: AuthedMeetupsRoute,
   AuthedPrepRoute: AuthedPrepRoute,
   AuthedReportsRoute: AuthedReportsRoute,

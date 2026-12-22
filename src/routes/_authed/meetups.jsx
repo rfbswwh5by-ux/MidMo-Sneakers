@@ -10,6 +10,11 @@ import TodayMeetups from "@/components/mgmt/TodayMeetups";
 import MeetupCalendar from "@/components/mgmt/MeetupCalendar";
 import RescheduleButton from "@/components/mgmt/RescheduleButton";
 import CopyMeetupButton from "@/components/mgmt/CopyMeetupButton";
+import MeetupQuickActions from "@/components/mgmt/MeetupQuickActions";
+import { CheckCircle2, X } from "lucide-react";
+import { downloadMeetupIcs } from "@/lib/calendar-ics";
+import { getBusinessSettings } from "@/lib/server-fns";
+import { shopNameOf } from "@/lib/spreadsheets";
 import SaleDialog from "@/components/mgmt/SaleDialog";
 import StatusPill from "@/components/shared/StatusPill";
 import { getMeetupsData } from "@/lib/data-fns";
@@ -49,6 +54,8 @@ export default function MeetupsPage() {
   const [selected, setSelected] = useState(null);
   const [saleOpen, setSaleOpen] = useState(false);
   const [salePrefill, setSalePrefill] = useState(null);
+  const [justSaved, setJustSaved] = useState(null);
+  const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: () => getBusinessSettings() });
 
   const { data: meetups = [], isLoading } = useQuery({
     queryKey: ["meetups"],
@@ -145,6 +152,8 @@ export default function MeetupsPage() {
   };
 
   const applySaved = (saved) => {
+    // Right after creating a meetup, offer Copy text + Add to Calendar.
+    if (!editing && saved?.id) setJustSaved(saved);
     patchMeetup(saved);
     setSelected(null);
     markStale(queryClient, ["inventory", "dashboard"]);
@@ -190,11 +199,36 @@ export default function MeetupsPage() {
         title="Meetups"
         subtitle={isLoading ? "Loading…" : `${count} meetup${count === 1 ? "" : "s"}`}
         action={
-          <button type="button" onClick={openNew} className="inline-flex h-10 items-center gap-1.5 rounded-full bg-primary px-4 text-sm font-semibold text-primary-foreground">
-            <CalendarPlus className="h-4 w-4" /> New
+          <button type="button" onClick={openNew} className="inline-flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-primary px-4 text-sm font-semibold text-primary-foreground">
+            <CalendarPlus className="h-4 w-4" /> New meetup
           </button>
         }
       />
+
+      {justSaved && (
+        <div className="mb-3 rounded-2xl border border-emerald-200 bg-emerald-50 p-3.5" data-testid="meetup-saved-banner">
+          <div className="flex items-start gap-2">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+            <p className="min-w-0 flex-1 break-words text-sm font-bold text-emerald-900">
+              Meetup saved for {justSaved.customer_name}
+            </p>
+            <button type="button" onClick={() => setJustSaved(null)} aria-label="Dismiss" className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-emerald-800">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            <CopyMeetupButton meetup={justSaved} />
+            <button
+              type="button"
+              data-testid="banner-calendar"
+              onClick={() => downloadMeetupIcs(justSaved, shopNameOf(settings))}
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-border bg-white px-3 text-xs font-semibold"
+            >
+              Add to Calendar
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="mb-3 flex w-full max-w-sm gap-1 rounded-full border border-border bg-white p-1">
         {VIEWS.map((item) => (
@@ -296,6 +330,7 @@ export default function MeetupsPage() {
                   </button>
                   <div className="flex flex-wrap items-center gap-2 px-4 pb-3 sm:shrink-0 sm:px-0 sm:pb-0">
                     <CopyMeetupButton meetup={meetup} />
+                    <MeetupQuickActions meetup={meetup} />
                     {OPEN_STATUSES.includes(meetup.status) && !meetup.sale_order_id && (
                       <RescheduleButton meetup={meetup} onSaved={patchMeetup} compact />
                     )}

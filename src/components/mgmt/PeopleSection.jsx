@@ -23,7 +23,7 @@ const onlyDigits = (value) => value.replace(/[^0-9]/g, "");
 export default function PeopleSection() {
   const { person, profile, checking, refresh } = useAccess();
   const queryClient = useQueryClient();
-  const { data: people = [], isLoading } = useQuery({ queryKey: ["people"], queryFn: () => getPeople() });
+  const { data: people = [], isLoading } = useQuery({ queryKey: ["people"], queryFn: () => getPeople(), enabled: Boolean(person && profile?.canManageTeam) });
   const [name, setName] = useState("");
   const [passcode, setPasscode] = useState("");
   const [reports, setReports] = useState(false);

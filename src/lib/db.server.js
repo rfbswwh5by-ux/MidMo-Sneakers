@@ -1,12 +1,20 @@
 // Server-only Postgres access. DATABASE_URL is set automatically when a Neon
 // database is connected to the Vercel project (Storage → Neon); Neon is reached
-// with its serverless driver over HTTP. Any other Postgres URL (for example a
+// with its serverless driver over HTTP for normal queries and over WebSocket
+// Client for interactive transactions. Any other Postgres URL (for example a
 // local database while testing) uses the standard `pg` driver instead.
 // The single `records` table is created on first use, so there is no migration step.
-import { neon } from "@neondatabase/serverless";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { Client as NeonClient, neon } from "@neondatabase/serverless";
 
 let sqlClient;
 let ready = null;
+const txStorage = new AsyncLocalStorage();
+
+// Stable advisory-lock key shared across all stock-mutating transactions so
+// concurrent orders, meetups, restocks, and deletes serialize cleanly without
+// deadlocking across multi-variant operations.
+export const STOCK_LOCK_KEY = 4404402;
 
 function connectionString() {
   const env = globalThis.process?.env || {};
@@ -48,20 +56,48 @@ function isNeonUrl(url) {
   }
 }
 
-// Both clients expose the same two calls: query(text, params) → rows, and
-// runTransaction([statements]) which runs them in one transaction.
+function wrapConnectedClient(client) {
+  return {
+    query: async (text, params = []) => (await client.query(text, params)).rows,
+    runTransaction: async (statements) => {
+      for (const text of statements) await client.query(text);
+    },
+  };
+}
+
+// Both clients expose query(text, params) → rows, runTransaction([statements]),
+// and interactiveTx(lockKey, fn) which runs fn inside BEGIN ... COMMIT with an
+// optional transaction-scoped advisory lock.
 function neonClient(url) {
   const sql = neon(url);
   return {
     query: (text, params = []) => sql.query(text, params),
     runTransaction: (statements) => sql.transaction(statements.map((text) => sql.query(text, []))),
+    interactiveTx: async (lockKey, fn) => {
+      const client = new NeonClient(url);
+      await client.connect();
+      try {
+        await client.query("BEGIN");
+        if (lockKey !== null && lockKey !== undefined) {
+          await client.query("SELECT pg_advisory_xact_lock($1)", [lockKey]);
+        }
+        const result = await txStorage.run(wrapConnectedClient(client), fn);
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => null);
+        throw error;
+      } finally {
+        await client.end().catch(() => null);
+      }
+    },
   };
 }
 
 async function pgClient(url) {
   const { default: pg } = await import("pg");
   const local = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
-  const pool = new pg.Pool({ connectionString: url, max: 5, ssl: local ? false : { rejectUnauthorized: false } });
+  const pool = new pg.Pool({ connectionString: url, max: 10, ssl: local ? false : { rejectUnauthorized: false } });
   return {
     query: async (text, params = []) => (await pool.query(text, params)).rows,
     runTransaction: async (statements) => {
@@ -70,6 +106,23 @@ async function pgClient(url) {
         await client.query("BEGIN");
         for (const text of statements) await client.query(text);
         await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => null);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+    interactiveTx: async (lockKey, fn) => {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        if (lockKey !== null && lockKey !== undefined) {
+          await client.query("SELECT pg_advisory_xact_lock($1)", [lockKey]);
+        }
+        const result = await txStorage.run(wrapConnectedClient(client), fn);
+        await client.query("COMMIT");
+        return result;
       } catch (error) {
         await client.query("ROLLBACK").catch(() => null);
         throw error;
@@ -98,6 +151,9 @@ export async function bootstrap(sql) {
 }
 
 export async function getSql() {
+  const activeTx = txStorage.getStore();
+  if (activeTx) return activeTx;
+
   if (!sqlClient) {
     const url = connectionString();
     if (!url) {
@@ -122,4 +178,14 @@ export async function getSql() {
   }
   await ready;
   return client;
+}
+
+export async function withTransaction(lockKey, fn) {
+  if (typeof lockKey === "function") {
+    fn = lockKey;
+    lockKey = STOCK_LOCK_KEY;
+  }
+  if (txStorage.getStore()) return fn();
+  const client = await getSql();
+  return client.interactiveTx(lockKey, fn);
 }

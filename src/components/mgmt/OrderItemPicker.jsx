@@ -213,6 +213,48 @@ export default function OrderItemPicker({ inventory, lines = [], onAdd, addLabel
     setQuantity(String(leftForVariant > 0 ? Math.min(next, leftForVariant) : next));
   };
 
+  // Flat quick-add matches when typing (e.g. "sp5der black L" or "jordan 10.5")
+  // so common order entry takes one tap instead of 3 nested steps.
+  const quickMatches = useMemo(() => {
+    const q = term.trim().toLowerCase();
+    if (q.length < 2) return [];
+    const tokens = q.split(/\s+/).filter(Boolean);
+    if (!tokens.length) return [];
+    const productById = new Map(products.map((p) => [p.id, p]));
+    const hits = [];
+    for (const v of variants) {
+      const p = productById.get(v.product_id);
+      if (!p) continue;
+      if (brand && p.brand !== brand) continue;
+      if (category && p.category !== category) continue;
+      const left = availableOf(v) - heldInLines(v.id);
+      if (left <= 0) continue;
+      const col = colorOf(v, p);
+      const hay = [p.name, p.brand, p.category, col, v.size, "size " + v.size, p.model, p.sku]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!tokens.every((t) => hay.includes(t))) continue;
+      hits.push({ product: p, variant: v, color: col, left });
+      if (hits.length >= 6) break;
+    }
+    return hits;
+  }, [term, products, variants, brand, category, lines]);
+
+  const quickAdd = (hit) => {
+    setError("");
+    onAdd({
+      product_id: hit.product.id,
+      variant_id: hit.variant.id,
+      product_name: hit.product.name,
+      brand: hit.product.brand,
+      color: hit.color,
+      size: String(hit.variant.size),
+      quantity: 1,
+      price: Number(hit.product.price) || 0,
+    });
+  };
+
   // ---------------------------------------------------------------- step 1
   if (!style) {
     return (
@@ -290,6 +332,42 @@ export default function OrderItemPicker({ inventory, lines = [], onAdd, addLabel
             </button>
           )}
         </div>
+
+        {!loading && quickMatches.length > 0 && (
+          <div className="mt-2 rounded-xl border border-primary/25 bg-primary/5 p-1.5" data-testid="quick-add-section">
+            <p className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-primary">Quick add</p>
+            <div className="space-y-1">
+              {quickMatches.map((hit) => (
+                <div
+                  key={hit.variant.id}
+                  className="flex min-w-0 items-center gap-2 rounded-lg bg-white px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold">{hit.product.name}</p>
+                    <p className="truncate text-[11px] text-muted-foreground">
+                      {hit.color ? hit.color + " · " : ""}Size {hit.variant.size} · {hit.left} left ·{" "}
+                      {Number(hit.product.price) > 0 ? (
+                        money(hit.product.price)
+                      ) : (
+                        <span className="ml-0.5 inline-flex rounded-full bg-amber-100 px-1.5 py-px text-[10px] font-bold text-amber-800" data-testid="quick-add-noprice">
+                          No price
+                        </span>
+                      )}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="quick-add-btn"
+                    onClick={() => quickAdd(hit)}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full bg-primary px-3 text-[11px] font-bold text-primary-foreground"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="mt-2 max-h-72 space-y-1 overflow-y-auto overflow-x-hidden rounded-xl border border-border p-1">
           {loading ? (

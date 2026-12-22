@@ -1,6 +1,7 @@
 import { Clock, MapPin, ReceiptText, Wallet } from "lucide-react";
 import RescheduleButton from "@/components/mgmt/RescheduleButton";
 import StatusPill from "@/components/shared/StatusPill";
+import MeetupQuickActions from "@/components/mgmt/MeetupQuickActions";
 import { formatTime, money } from "@/lib/format";
 
 const mapsUrl = (location) =>
@@ -67,6 +68,8 @@ export default function TodayMeetupCard({ meetup, onOpen, onRecordSale, onChange
         )}
         {total > 0 && <p className="mt-1.5 text-right text-xs font-bold">{money(total)}</p>}
       </div>
+
+      <MeetupQuickActions meetup={meetup} className="mt-3" />
 
       <div className="mt-3 flex gap-2">
         <button

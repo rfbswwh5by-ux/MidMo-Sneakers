@@ -61,6 +61,11 @@ export function buildRestockTable(rows, options = {}) {
       size: String(row.size ?? "").trim(),
       status: left <= 0 ? "OUT" : "LOW",
       inStock: left,
+      // Pre-fill Qty to Order from the size target, if one is set.
+      qtyToOrder: (() => {
+        const target = Number(row.target_qty) || 0;
+        return target > 0 ? Math.max(0, target - left) : "";
+      })(),
     };
   });
   const out = table.filter((r) => r.status === "OUT").length;
@@ -89,7 +94,7 @@ export function restockFileName(shopName, date = new Date()) {
 
 // Plain rows for the on-screen preview and "Copy as table".
 export function restockTableRows(table) {
-  return [RESTOCK_HEADERS, ...table.map((r) => [r.brand, r.style, r.color, r.size, r.status, r.inStock, "", ""])];
+  return [RESTOCK_HEADERS, ...table.map((r) => [r.brand, r.style, r.color, r.size, r.status, r.inStock, r.qtyToOrder ?? "", ""])];
 }
 
 export function restockTableTsv(table) {
@@ -129,7 +134,9 @@ export function buildRestockSheets(rows, options = {}) {
       backgroundColor: r.status === "OUT" ? "#FEE2E2" : "#FEF3C7",
     },
     { value: r.inStock, type: Number, align: "center" },
-    { type: Number, backgroundColor: INPUT_FILL, align: "center" },
+    r.qtyToOrder === "" || r.qtyToOrder === undefined
+      ? { type: Number, backgroundColor: INPUT_FILL, align: "center" }
+      : { value: r.qtyToOrder, type: Number, backgroundColor: INPUT_FILL, align: "center" },
     { type: String, backgroundColor: "#FFFBEA" },
   ]);
   const orderList = {

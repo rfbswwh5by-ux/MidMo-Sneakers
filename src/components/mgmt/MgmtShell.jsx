@@ -1,6 +1,5 @@
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
   CalendarClock,
@@ -16,12 +15,11 @@ import {
   Settings as SettingsIcon,
   Upload,
   X,
+  BookOpen,
 } from "lucide-react";
 import { useAccess } from "@/lib/access";
 import { ROLE_LABELS } from "@/lib/staff";
 import { LOGO_URL, initials } from "@/lib/format";
-import { getBusinessSettings } from "@/lib/server-fns";
-import { shopNameOf } from "@/lib/spreadsheets";
 import GlobalSearch from "@/components/mgmt/GlobalSearch";
 import { cn } from "@/lib/utils";
 
@@ -43,7 +41,7 @@ const MOBILE_TABS = [
   { to: "/meetups", label: "Meetups", icon: CalendarClock },
 ];
 
-const MORE_PATHS = ["/sales", "/reports", "/restock", "/settings"];
+const MORE_PATHS = ["/sales", "/reports", "/restock", "/settings", "/guide"];
 
 function isActive(pathname, to) {
   if (to === "/") return pathname === "/";
@@ -57,8 +55,8 @@ export default function MgmtShell({ children }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: () => getBusinessSettings(), enabled: Boolean(person) });
-  const shopName = shopNameOf(settings);
+  // Branding is locked to MidMo Sneakers.
+  const shopName = "MidMo Sneakers";
 
   // Cmd/Ctrl + K opens search anywhere.
   useEffect(() => {
@@ -96,7 +94,8 @@ export default function MgmtShell({ children }) {
     ...(canSeeReports ? [{ to: "/reports", label: "Reports", hint: "Revenue and profit", icon: BarChart3 }] : []),
     { to: "/restock", label: "Receive delivery", hint: "Add boxes that arrived", icon: PackagePlus },
     { action: "import", label: "Import stock", hint: "Upload or download a spreadsheet", icon: Upload },
-    { to: "/settings", label: "Settings", hint: "Alerts, people, shop name, backups", icon: SettingsIcon },
+    { to: "/settings", label: "Settings", hint: "Alerts, people, backups", icon: SettingsIcon },
+    { to: "/guide", label: "How to use", hint: "Plain-English guide to the whole app", icon: BookOpen },
   ];
 
   const quickActions = [
@@ -109,7 +108,7 @@ export default function MgmtShell({ children }) {
     <div className="min-h-[100dvh] bg-muted/30">
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 flex-col border-r border-border bg-white lg:flex">
         <div className="flex h-20 items-center border-b border-border px-5">
-          <Link to="/" className="flex min-w-0 items-center gap-2">
+          <Link to="/" className="flex min-w-0 items-center gap-2" data-testid="sidebar-brand">
             <img src={LOGO_URL} alt={shopName} className="h-9 w-auto object-contain" />
           </Link>
         </div>
@@ -131,6 +130,7 @@ export default function MgmtShell({ children }) {
             {desktopNav.map((item) => (
               <SidebarLink key={item.to} item={item} active={isActive(location.pathname, item.to)} />
             ))}
+            <SidebarLink item={{ to: "/guide", label: "How to use", icon: BookOpen }} active={isActive(location.pathname, "/guide")} />
             <Link
               to="/restock"
               className={cn(
@@ -166,7 +166,7 @@ export default function MgmtShell({ children }) {
 
       <div className="lg:pl-64">
         <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-2 border-b border-border bg-white/90 px-4 backdrop-blur lg:hidden">
-          <Link to="/" className="min-w-0">
+          <Link to="/" className="min-w-0" data-testid="mobile-brand">
             <img src={LOGO_URL} alt={shopName} className="h-8 w-auto object-contain" />
           </Link>
           <div className="flex items-center gap-2">
@@ -189,18 +189,20 @@ export default function MgmtShell({ children }) {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl px-3.5 pb-safe-nav pt-4 sm:px-6 sm:pt-5 lg:pb-12 lg:pt-8">{children}</main>
+        <main className="mx-auto w-full max-w-6xl px-3.5 pb-28 pt-4 sm:px-6 sm:pt-5 lg:pb-12 lg:pt-8">{children}</main>
       </div>
 
-      {/* Floating quick-action button (phones and tablets) */}
+      {/* Floating quick-action button (phones and tablets; hidden on form pages with sticky save bars) */}
+      {!(location.pathname === "/restock" || (location.pathname.startsWith("/inventory/") && !location.pathname.startsWith("/inventory/style"))) && (
       <button
         type="button"
         onClick={() => setQuickOpen(true)}
         aria-label="Quick actions"
-        className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] right-3.5 z-30 grid h-12 w-12 sm:right-4 sm:h-14 sm:w-14 place-items-center rounded-full bg-primary text-primary-foreground shadow-lg shadow-primary/30 transition active:scale-95 lg:hidden"
+        className="fixed bottom-[calc(4.15rem+env(safe-area-inset-bottom))] right-3 z-30 grid h-11 w-11 sm:right-4 sm:h-13 sm:w-13 place-items-center rounded-full bg-primary/95 text-primary-foreground shadow-md shadow-primary/25 transition active:scale-95 lg:hidden"
       >
-        <span className="text-3xl font-light leading-none">+</span>
+        <span className="text-2xl font-light leading-none">+</span>
       </button>
+      )}
 
       <nav className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden">
         <div className="grid grid-cols-5">

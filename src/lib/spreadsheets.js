@@ -4,9 +4,9 @@
 
 export const DEFAULT_SHOP_NAME = "MidMo Sneakers";
 
-export function shopNameOf(settings) {
-  const name = String(settings?.shop_name ?? "").trim();
-  return name || DEFAULT_SHOP_NAME;
+// Branding is locked: always MidMo Sneakers, whatever a saved value says.
+export function shopNameOf() {
+  return DEFAULT_SHOP_NAME;
 }
 
 export function shopSlug(name) {

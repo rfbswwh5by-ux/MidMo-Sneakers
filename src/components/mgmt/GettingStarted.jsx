@@ -36,7 +36,13 @@ export default function GettingStarted({ isOwner }) {
     setState(readState());
   }, []);
 
-  if (!state || !data || state.dismissed) return null;
+  if (!state || !data || state.dismissed) {
+    return (
+      <p className="mb-3 text-right text-xs">
+        <Link to="/guide" className="font-semibold text-primary" data-testid="guide-link-home">How to use this app</Link>
+      </p>
+    );
+  }
 
   const steps = [
     { id: "alert", label: "Set your low stock alert", hint: "Choose when a size counts as low.", done: data.alertSet || state.alert, to: "/settings" },
@@ -45,7 +51,13 @@ export default function GettingStarted({ isOwner }) {
     { id: "home", label: "Add to your Home Screen", hint: "Open it like a real app, full screen.", done: isStandalone() || state.home, action: "home" },
   ];
   const doneCount = steps.filter((s) => s.done).length;
-  if (doneCount === steps.length) return null;
+  if (doneCount === steps.length) {
+    return (
+      <p className="mb-3 text-right text-xs">
+        <Link to="/guide" className="font-semibold text-primary" data-testid="guide-link-home">How to use this app</Link>
+      </p>
+    );
+  }
 
   const dismiss = () => {
     const next = { ...state, dismissed: true };
@@ -105,6 +117,9 @@ export default function GettingStarted({ isOwner }) {
           })}
         </ul>
       )}
+      <div className="border-t border-border px-4 py-2.5 text-right">
+        <Link to="/guide" className="text-xs font-semibold text-primary" data-testid="guide-link-home">New here? Read the How to use guide →</Link>
+      </div>
     </section>
   );
 }

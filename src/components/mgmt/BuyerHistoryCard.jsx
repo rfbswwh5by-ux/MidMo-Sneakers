@@ -50,6 +50,10 @@ export default function BuyerHistoryCard({ history, canViewFinancials, name = ""
           </span>
         )}
       </div>
+      {Array.isArray(history.sizes) && history.sizes.length > 1 && (
+        <p className="mt-1.5 text-[11px] text-muted-foreground">Sizes bought: {history.sizes.join(", ")}</p>
+      )}
+      {history.lastItem && <p className="mt-0.5 truncate text-[11px] text-muted-foreground">Last bought: {history.lastItem}</p>}
       {footer && <p className="mt-1.5 text-[11px] text-muted-foreground">{footer}</p>}
     </div>
   );

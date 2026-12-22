@@ -1,7 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { CheckSquare, Download, Package, PackagePlus, Plus, Search, Trash2, Upload } from "lucide-react";
+import { CheckSquare, Download, Package, PackagePlus, Plus, Search, Tag, Trash2, Upload } from "lucide-react";
 import PageHeader from "@/components/mgmt/PageHeader";
 import EmptyState from "@/components/mgmt/EmptyState";
 import ImportDialog from "@/components/mgmt/ImportDialog";
@@ -15,6 +15,9 @@ import { cn } from "@/lib/utils";
 import { useAccess } from "@/lib/access";
 import { isOpenHold } from "@/lib/holds";
 import { money } from "@/lib/format";
+import { ctDateStamp, shopNameOf, shopSlug } from "@/lib/spreadsheets";
+import BarcodeScanButton from "@/components/mgmt/BarcodeScanButton";
+import PriceQueueDialog from "@/components/mgmt/PriceQueueDialog";
 import { friendlyError, markStale } from "@/lib/sync";
 import { deleteProductsBulk } from "@/lib/server-fns";
 import { useQueryClient } from "@tanstack/react-query";
@@ -58,6 +61,7 @@ function InventoryPage() {
   const [deleteAsk, setDeleteAsk] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [priceQueueOpen, setPriceQueueOpen] = useState(false);
 
   useEffect(() => {
     writeUi(FILTER_KEY, { term, category, brand, size, stock, sort });
@@ -157,6 +161,11 @@ function InventoryPage() {
     let retail = 0;
     let cost = 0;
     let unpriced = 0;
+    // Estimated profit only counts priced items, so unpriced ($0) rows never
+    // make it look like a loss.
+    let pricedRetail = 0;
+    let pricedCost = 0;
+    let pricedUnits = 0;
     for (const row of rows) {
       const price = Number(row.product.price) || 0;
       const unitCost = Number(row.product.cost) || 0;
@@ -166,9 +175,14 @@ function InventoryPage() {
         retail += avail * price;
         cost += avail * unitCost;
         if (!(price > 0)) unpriced += avail;
+        else {
+          pricedRetail += avail * price;
+          pricedCost += avail * unitCost;
+          pricedUnits += avail;
+        }
       }
     }
-    return { retail, cost, profit: retail - cost, unpriced };
+    return { retail, cost, profit: pricedRetail - pricedCost, pricedUnits, unpriced };
   }, [rows]);
   const showStockValue = Boolean(profile.canViewFinancials) && !isLoading && rows.length > 0;
 
@@ -204,7 +218,7 @@ function InventoryPage() {
           ])
         : [[row.product.name, row.product.brand, row.product.category, row.product.color || "", "", row.product.sku || "", 0, 0, ...costCell(row.product), row.product.price || 0, row.product.availability || ""]],
     );
-    downloadCsv(`midmo-inventory-${new Date().toISOString().slice(0, 10)}.csv`, [header, ...body]);
+    downloadCsv(shopSlug(shopNameOf(data?.settings)) + "-inventory-" + ctDateStamp() + ".csv", [header, ...body]);
   };
 
   const toggleIds = (ids) =>
@@ -296,12 +310,15 @@ function InventoryPage() {
         <p className="-mt-2 mb-3 break-words text-[11px] leading-relaxed text-muted-foreground" data-testid="stock-value">
           Stock value: <span className="whitespace-nowrap"><span className="font-semibold text-foreground">{money(stockValue.retail)}</span> retail</span> ·{" "}
           <span className="whitespace-nowrap"><span className="font-semibold text-foreground">{money(stockValue.cost)}</span> cost</span> ·{" "}
-          <span className="whitespace-nowrap">
-            <span className={cn("font-semibold", stockValue.profit < 0 ? "text-red-600" : "text-emerald-700")}>
-              {money(stockValue.profit)}
-            </span>{" "}
-            est. profit
-          </span>
+          {stockValue.pricedUnits > 0 && (
+            <span className="whitespace-nowrap">
+              <span className={cn("font-semibold", stockValue.profit < 0 ? "text-red-600" : "text-emerald-700")}>
+                {stockValue.profit > 0 ? "+" : ""}
+                {money(stockValue.profit)}
+              </span>{" "}
+              est. profit{stockValue.unpriced > 0 ? " (on priced items)" : ""}
+            </span>
+          )}
           {stockValue.unpriced > 0 && <span className="whitespace-nowrap"> · {stockValue.unpriced} unpriced</span>}
         </p>
       )}
@@ -336,7 +353,8 @@ function InventoryPage() {
         </div>
       )}
 
-      <div className="relative">
+      <div className="flex items-center gap-2">
+      <div className="relative min-w-0 flex-1">
         <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
         <input
           value={term}
@@ -344,6 +362,8 @@ function InventoryPage() {
           placeholder="Search name, brand, category, color, SKU"
           className="h-11 w-full rounded-xl border border-border bg-white pl-11 pr-4 text-[16px] sm:text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
         />
+      </div>
+      <BarcodeScanButton iconOnly className="h-11 w-11 shrink-0 rounded-xl" />
       </div>
 
       <div className="no-scrollbar mt-3 flex flex-wrap gap-2 pb-1">
@@ -353,6 +373,16 @@ function InventoryPage() {
         <FilterChip active={stock === "out"} onClick={() => setStock("out")}>Out of stock</FilterChip>
         <FilterChip active={stock === "restock"} onClick={() => setStock("restock")}>Order list</FilterChip>
         <FilterChip active={stock === "noprice"} onClick={() => setStock("noprice")}>Missing price</FilterChip>
+        {rows.some((r) => needsPrice(r.product)) && (
+          <button
+            type="button"
+            onClick={() => setPriceQueueOpen(true)}
+            data-testid="price-missing-btn"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-3.5 py-1.5 text-xs font-bold text-amber-800"
+          >
+            <Tag className="h-3.5 w-3.5" /> Price missing ({rows.filter((r) => needsPrice(r.product)).length})
+          </button>
+        )}
       </div>
 
       <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -401,7 +431,22 @@ function InventoryPage() {
                 <Link to="/inventory/new" className="inline-flex h-11 items-center gap-1.5 rounded-full bg-primary px-5 text-sm font-semibold text-primary-foreground">
                   <Plus className="h-4 w-4" /> Add product
                 </Link>
-              ) : null
+              ) : (
+                <button
+                  type="button"
+                  data-testid="reset-filters"
+                  onClick={() => {
+                    setTerm("");
+                    setCategory("");
+                    setBrand("");
+                    setSize("");
+                    setStock("");
+                  }}
+                  className="inline-flex h-11 items-center rounded-full bg-primary px-5 text-sm font-semibold text-primary-foreground"
+                >
+                  Reset filters
+                </button>
+              )
             }
           />
         </div>
@@ -439,8 +484,11 @@ function InventoryPage() {
       )}
 
       {selectMode && (
-        <div className="fixed inset-x-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom))] z-40 px-3 lg:bottom-6">
-          <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2 rounded-2xl border border-border bg-white p-2.5 shadow-lg">
+        <div
+          data-testid="bulk-action-bar"
+          className="fixed inset-x-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom))] z-40 px-3 lg:bottom-6 lg:left-64"
+        >
+          <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2 rounded-2xl border border-border bg-white/95 p-2.5 shadow-lg backdrop-blur">
             <p className="min-w-0 flex-1 basis-full text-xs font-semibold sm:basis-auto">
               {plural(selectedStyles, "style")}
               {partialStyles > 0 ? " + " + plural(partialStyles, "partial style") : ""} · {plural(selected.size, "color")} selected
@@ -475,6 +523,13 @@ function InventoryPage() {
             >
               <Trash2 className="h-3.5 w-3.5" /> Delete selected
             </button>
+            <button
+              type="button"
+              onClick={exitSelect}
+              className="h-10 rounded-full border border-border bg-muted/50 px-3 text-xs font-semibold"
+            >
+              Done
+            </button>
             {deleteError && <p className="basis-full text-xs font-medium text-red-600">{deleteError}</p>}
           </div>
         </div>
@@ -496,6 +551,7 @@ function InventoryPage() {
       />
 
       <ImportDialog open={importOpen} onOpenChange={setImportOpen} />
+      <PriceQueueDialog open={priceQueueOpen} onOpenChange={setPriceQueueOpen} />
     </>
   );
 }

@@ -53,6 +53,7 @@ export default function ProductForm({ product, variants: initialVariants = [], c
   const started = useRef(false);
 
   const [sameAs, setSameAs] = useState("");
+  const [sameOpen, setSameOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [form, setForm] = useState(() => ({
     ...BLANK,
@@ -275,20 +276,34 @@ export default function ProductForm({ product, variants: initialVariants = [], c
       className="space-y-4 pb-4"
     >
       {!product && styles.length > 0 && (
-        <section className="rounded-2xl border border-border bg-white p-4 sm:p-5">
-          <h2 className="text-sm font-bold">Same item?</h2>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            If this is another color of something you already have, pick it and the price and cost carry over.
-          </p>
-          <select value={sameAs} onChange={(e) => chooseSameAs(e.target.value)} className={`${inputClass} mt-3`}>
-            <option value="">No, it's a new item</option>
-            {styles.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name}
-                {item.brand ? ` · ${item.brand}` : ""}
-              </option>
-            ))}
-          </select>
+        <section className="rounded-2xl border border-border bg-white p-4 sm:p-5" data-testid="same-style-section">
+          <button
+            type="button"
+            onClick={() => setSameOpen((v) => !v)}
+            aria-expanded={sameOpen || Boolean(sameAs)}
+            className="flex w-full items-center justify-between gap-2 text-left"
+          >
+            <span className="text-sm font-bold text-foreground">Add a new color to an existing style?</span>
+            <span className="shrink-0 text-xs font-semibold text-primary">
+              {sameOpen || sameAs ? "Hide" : "Choose style"}
+            </span>
+          </button>
+          {(sameOpen || Boolean(sameAs)) && (
+            <div className="mt-2.5">
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Pick an existing style and its brand, category, price, and cost will carry over automatically.
+              </p>
+              <select value={sameAs} onChange={(e) => chooseSameAs(e.target.value)} className={`${inputClass} mt-2.5`}>
+                <option value="">No, it's a brand-new style</option>
+                {styles.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                    {item.brand ? ` · ${item.brand}` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </section>
       )}
 
@@ -392,7 +407,7 @@ export default function ProductForm({ product, variants: initialVariants = [], c
       {error && <p className="rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{error}</p>}
       {notice && <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-700">{notice}</p>}
 
-      <div className="sticky bottom-20 z-10 space-y-2 lg:bottom-4">
+      <div className="sticky bottom-[calc(4rem+env(safe-area-inset-bottom))] z-10 space-y-2 rounded-2xl border border-border bg-white/95 p-3 shadow-sm backdrop-blur lg:bottom-4">
         <div className="flex gap-2">
           <button
             type="button"

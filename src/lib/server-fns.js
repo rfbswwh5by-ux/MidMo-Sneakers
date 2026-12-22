@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireAccess } from "@/lib/access-middleware";
+import { STOCK_LOCK_KEY, getSql, withTransaction } from "@/lib/db.server";
 import { serviceClient as svc } from "@/lib/entities.server";
 import { staffProfile } from "@/lib/staff";
 import { addDaysISO, todayISO } from "@/lib/format";
@@ -90,14 +91,17 @@ export const getDashboard = createServerFn({ method: "GET" })
     let availableUnits = 0;
     let inventoryValue = 0;
     let retailValue = 0;
+    const missingPriceProducts = new Set();
     for (const variant of variantList) {
       const quantity = Number(variant.quantity) || 0;
       const product = byId.get(variant.product_id);
       unitsOnHand += quantity;
       availableUnits += Math.max(0, quantity - (held.get(variant.id) || 0));
       if (product) {
+        const price = Number(product.price) || 0;
         inventoryValue += quantity * (Number(product.cost) || 0);
-        retailValue += quantity * (Number(product.price) || 0);
+        retailValue += quantity * price;
+        if (quantity > 0 && price <= 0) missingPriceProducts.add(product.id);
       }
     }
 
@@ -116,6 +120,7 @@ export const getDashboard = createServerFn({ method: "GET" })
         product_id: row.product.id,
         name: row.product.name,
         brand: row.product.brand,
+        color: row.product.color || "",
         size: row.variant.size,
         available: row.available,
       }));
@@ -154,6 +159,7 @@ export const getDashboard = createServerFn({ method: "GET" })
       reservedUnits: unitsOnHand - availableUnits,
       inventoryValue,
       retailValue,
+      missingPriceCount: missingPriceProducts.size,
       revenue30: total(inRange),
       profit30: profit(inRange),
       saleCount30: inRange.length,
@@ -171,7 +177,7 @@ export const getDashboard = createServerFn({ method: "GET" })
     };
     if (profile.canViewFinancials) return summary;
     // Partners don't see money on the Overview, so it isn't sent to them either.
-    const { inventoryValue: _iv, retailValue: _rv, profit30: _p30, todayProfit: _tp, todayRevenue: _tr, revenue30: _r30, ...visible } = summary;
+    const { inventoryValue: _iv, retailValue: _rv, missingPriceCount: _mp, profit30: _p30, todayProfit: _tp, todayRevenue: _tr, revenue30: _r30, ...visible } = summary;
     return visible;
   });
 
@@ -207,7 +213,7 @@ export const recordOrder = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
-
+    return withTransaction(STOCK_LOCK_KEY, async () => {
     const linked = data.meetup?.id
       ? await client.entities.Meetup.get(data.meetup.id).catch(() => null)
       : null;
@@ -349,6 +355,7 @@ export const recordOrder = createServerFn({ method: "POST" })
       count: created.length,
       total: created.reduce((sum, s) => sum + (Number(s.sale_price) || 0) * (Number(s.quantity) || 0), 0),
     };
+    });
   });
 
 async function reverseOne(client, sale, reason, user) {
@@ -684,12 +691,23 @@ export const deleteProduct = createServerFn({ method: "POST" })
     const profile = requireTeam(context.user);
     if (!profile.isOwner) throw denied("Only the owner can delete products.");
     const client = svc;
-    const product = await client.entities.Product.get(data.id);
-    const variants = arr(await client.entities.ProductVariant.filter({ product_id: data.id }, { limit: 500 }));
-    for (const v of variants) await client.entities.ProductVariant.delete(v.id);
-    await client.entities.Product.delete(data.id);
-    await logActivity(client, context.user, "Product deleted", "Product", data.id, product?.name ?? "");
-    return { ok: true };
+    return withTransaction(STOCK_LOCK_KEY, async () => {
+      const product = await client.entities.Product.get(data.id);
+      const variants = arr(await client.entities.ProductVariant.filter({ product_id: data.id }, { limit: 500 }));
+      const holds = await loadHolds(client);
+      const reservedTotal = variants.reduce((sum, v) => sum + (holds.get(v.id) || 0), 0);
+      if (reservedTotal > 0) {
+        const label = product.name + (product.color ? " (" + product.color + ")" : "");
+        throw new Error(
+          `Can't delete ${label} — ${reservedTotal} ${reservedTotal === 1 ? "unit is" : "units are"} reserved for an active meetup. Cancel or complete the meetup first.`,
+        );
+      }
+      await archiveToTrash(client, context.user, [{ product, variants }]);
+      for (const v of variants) await client.entities.ProductVariant.delete(v.id);
+      await client.entities.Product.delete(data.id);
+      await logActivity(client, context.user, "Product deleted", "Product", data.id, product?.name ?? "");
+      return { ok: true };
+    });
   });
 
 export const saveMeetup = createServerFn({ method: "POST" })
@@ -723,7 +741,7 @@ export const saveMeetup = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
-
+    return withTransaction(STOCK_LOCK_KEY, async () => {
     const previous = data.id ? await client.entities.Meetup.get(data.id).catch(() => null) : null;
     if (previous?.sale_order_id) {
       throw new Error("This meetup already has a sale recorded. Reverse the sale before changing it.");
@@ -786,6 +804,14 @@ export const saveMeetup = createServerFn({ method: "POST" })
       ? await client.entities.Meetup.update(data.id, body)
       : await client.entities.Meetup.create({ ...body, payment_status: "Unpaid" });
 
+    const touchedProducts = new Set([
+      ...(previous?.items ?? []).map((item) => item.product_id),
+      ...(meetup.items ?? []).map((item) => item.product_id),
+    ].filter(Boolean));
+    if (touchedProducts.size) {
+      const holdsAfter = await loadHolds(client);
+      for (const productId of touchedProducts) await recomputeProduct(client, productId, holdsAfter).catch(() => null);
+    }
     await logActivity(
       client,
       context.user,
@@ -795,6 +821,7 @@ export const saveMeetup = createServerFn({ method: "POST" })
       `${data.customer_name} · ${data.date}${data.time ? ` ${data.time}` : ""}`,
     );
     return meetup;
+    });
   });
 
 export const updateMeetupStatus = createServerFn({ method: "POST" })
@@ -803,6 +830,7 @@ export const updateMeetupStatus = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
+    return withTransaction(STOCK_LOCK_KEY, async () => {
     const meetup = await client.entities.Meetup.get(data.id);
     const hasSale = Boolean(meetup.sale_order_id);
 
@@ -829,8 +857,14 @@ export const updateMeetupStatus = createServerFn({ method: "POST" })
     if (data.status === "Completed") patch.date = todayISO();
 
     const updated = await client.entities.Meetup.update(data.id, patch);
+    const productIds = [...new Set((meetup.items ?? []).map((item) => item.product_id).filter(Boolean))];
+    if (productIds.length) {
+      const holds = await loadHolds(client);
+      for (const productId of productIds) await recomputeProduct(client, productId, holds).catch(() => null);
+    }
     await logActivity(client, context.user, `Meetup ${data.status.toLowerCase()}`, "Meetup", meetup.id, meetup.customer_name);
     return updated;
+    });
   });
 
 export const deleteMeetup = createServerFn({ method: "POST" })
@@ -839,10 +873,23 @@ export const deleteMeetup = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
-    const meetup = await client.entities.Meetup.get(data.id).catch(() => null);
-    await client.entities.Meetup.delete(data.id);
-    await logActivity(client, context.user, "Meetup deleted", "Meetup", data.id, meetup?.customer_name ?? "");
-    return { ok: true };
+    return withTransaction(STOCK_LOCK_KEY, async () => {
+      const meetup = await client.entities.Meetup.get(data.id).catch(() => null);
+      if (!meetup) return { ok: true };
+      if (meetup.sale_order_id) {
+        throw new Error("This meetup already has a completed sale. Reverse the sale first.");
+      }
+      await client.entities.Meetup.delete(data.id);
+      const productIds = [...new Set((meetup.items ?? []).map((item) => item.product_id).filter(Boolean))];
+      if (productIds.length) {
+        const holds = await loadHolds(client);
+        for (const productId of productIds) {
+          await recomputeProduct(client, productId, holds).catch(() => null);
+        }
+      }
+      await logActivity(client, context.user, "Meetup deleted", "Meetup", data.id, meetup?.customer_name ?? "");
+      return { ok: true };
+    });
   });
 
 // Moving a meetup only touches its date and time, so the items and their holds
@@ -928,6 +975,7 @@ export const receiveDelivery = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
+    return withTransaction(STOCK_LOCK_KEY, async () => {
     const productIds = [...new Set(data.entries.map((entry) => entry.product_id))];
 
     const products = arr(
@@ -998,6 +1046,7 @@ export const receiveDelivery = createServerFn({ method: "POST" })
       `${added} units across ${updates.length} sizes`,
     );
     return { added, items: updates.length };
+    });
   });
 
 // Colorway = product name + brand + color, compared case-insensitively.
@@ -1457,7 +1506,7 @@ export const getBuyerHistory = createServerFn({ method: "GET" })
       .filter(Boolean)
       .sort();
 
-    return {
+    const result = {
       checked: true,
       meetups: meetupRows.length,
       orders: new Set(saleRows.map((sale) => sale.order_id || sale.id)).size,
@@ -1475,7 +1524,17 @@ export const getBuyerHistory = createServerFn({ method: "GET" })
         }, new Map()).entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "",
       noShows: meetupRows.filter((meetup) => meetup.status === "No-show").length,
       canceled: meetupRows.filter((meetup) => meetup.status === "Canceled").length,
+      sizes: [...sizeCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([size]) => size),
+      items: saleRows.reduce((sum, sale) => sum + (Number(sale.quantity) || 0), 0),
+      lastItem: (() => {
+        const latest = [...saleRows].sort((a, b) => String(a.sale_date || "").localeCompare(String(b.sale_date || ""))).pop();
+        if (!latest) return "";
+        return [latest.product_name, latest.color, latest.size ? "Size " + latest.size : ""].filter(Boolean).join(" · ");
+      })(),
     };
+    // Spend is financial: Partners never receive it.
+    if (!staffProfile(context.user).canViewFinancials) delete result.spent;
+    return result;
   });
 
 // The nightly close-out: what came in by cash vs. app, and what is still owed.
@@ -1589,6 +1648,7 @@ export const getRestockNeeds = createServerFn({ method: "GET" })
         onHand,
         reserved: held,
         sold30,
+        target_qty: Number(variant.target_qty) || 0,
       };
       // A size marked "not restocking" stays out of the list but is still
       // reachable, so it can always be put back.
@@ -1612,6 +1672,10 @@ export const logClientActivity = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+// Branding is locked: the app always shows MidMo Sneakers, whoever is signed in.
+export const LOCKED_SHOP_NAME = "MidMo Sneakers";
+export const LOCKED_SHOP_TAGLINE = "Buy, Sell, Trade";
+
 export const getBusinessSettings = createServerFn({ method: "GET" })
   .middleware([requireAccess])
   .handler(async ({ context }) => {
@@ -1622,9 +1686,12 @@ export const getBusinessSettings = createServerFn({ method: "GET" })
     return {
       id: settings?.id ?? null,
       low_stock_threshold: Number(settings?.low_stock_threshold ?? 1),
-      shop_name: String(settings?.shop_name ?? "").trim(),
-      shop_tagline: String(settings?.shop_tagline ?? "").trim(),
+      // Branding is fixed to MidMo Sneakers; any leftover DB values are ignored.
+      shop_name: LOCKED_SHOP_NAME,
+      shop_tagline: LOCKED_SHOP_TAGLINE,
       auto_lock_seconds,
+      shop_logo: "",
+      accent_color: "",
     };
   });
 
@@ -1633,20 +1700,17 @@ export const saveBusinessSettings = createServerFn({ method: "POST" })
   .validator(
     z.object({
       low_stock_threshold: z.coerce.number().int().min(0).max(1000),
-      shop_name: z.string().max(60).optional(),
-      shop_tagline: z.string().max(80).optional(),
       auto_lock_seconds: z.coerce.number().int().refine((v) => [0, 15, 60, 300].includes(v), "Invalid auto-lock option.").optional(),
     }),
   )
   .handler(async ({ data, context }) => {
-    requireTeam(context.user);
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can change shop settings.");
     const client = svc;
     const settings = await getSettings(client);
     const patch = { low_stock_threshold: data.low_stock_threshold };
-    const ownerNow = staffProfile(context.user).isOwner;
-    if (ownerNow && data.shop_name !== undefined) patch.shop_name = data.shop_name.trim();
-    if (ownerNow && data.shop_tagline !== undefined) patch.shop_tagline = data.shop_tagline.trim();
-    if (ownerNow && data.auto_lock_seconds !== undefined) patch.auto_lock_seconds = data.auto_lock_seconds;
+    // Branding fields (shop name, tagline, logo, accent color) are locked and ignored.
+    if (data.auto_lock_seconds !== undefined) patch.auto_lock_seconds = data.auto_lock_seconds;
     const saved = settings
       ? await client.entities.Settings.update(settings.id, patch)
       : await client.entities.Settings.create(patch);
@@ -1662,57 +1726,73 @@ export const saveBusinessSettings = createServerFn({ method: "POST" })
     return {
       id: saved.id,
       low_stock_threshold: Number(saved.low_stock_threshold),
-      shop_name: String(saved.shop_name ?? "").trim(),
-      shop_tagline: String(saved.shop_tagline ?? "").trim(),
+      shop_name: LOCKED_SHOP_NAME,
+      shop_tagline: LOCKED_SHOP_TAGLINE,
       auto_lock_seconds: [0, 15, 60, 300].includes(savedLock) ? savedLock : 15,
+      shop_logo: "",
+      accent_color: "",
     };
   });
 
 export const quickRestock = createServerFn({ method: "POST" })
   .middleware([requireAccess])
-  .validator(z.object({ variant_id: z.string(), delta: z.coerce.number().int().min(-100).max(100) }))
+  .validator(z.object({ variant_id: z.string(), delta: z.coerce.number().int().min(-10000).max(10000) }))
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     if (data.delta === 0) throw new Error("Nothing to change.");
     const client = svc;
-    const variant = await client.entities.ProductVariant.get(data.variant_id);
-    const product = await client.entities.Product.get(variant.product_id).catch(() => null);
-    const before = Number(variant.quantity) || 0;
-    const after = Math.max(0, before + data.delta);
-    if (after === before) throw new Error("That size is already at 0.");
+    return withTransaction(STOCK_LOCK_KEY, async () => {
+      const variant = await client.entities.ProductVariant.get(data.variant_id);
+      const product = await client.entities.Product.get(variant.product_id).catch(() => null);
+      const before = Number(variant.quantity) || 0;
+      const after = Math.max(0, before + data.delta);
+      if (after === before) throw new Error("That size is already at 0.");
 
-    // Stock coming back in clears the "not restocking" flag on its own.
-    const patch = { quantity: after };
-    if (after > 0 && variant.ignore_low_stock) patch.ignore_low_stock = false;
-    await client.entities.ProductVariant.update(variant.id, patch);
-    await recomputeProduct(client, variant.product_id);
+      const holds = await loadHolds(client);
+      const reserved = holds.get(variant.id) || 0;
+      if (after < reserved) {
+        throw new Error(
+          `Can't set Size ${variant.size} to ${after} — ${reserved} ${reserved === 1 ? "is" : "are"} reserved for an active meetup. Cancel or change the meetup first.`,
+        );
+      }
 
-    const moved = after - before;
-    const cost = Number(product?.cost) || 0;
-    await client.entities.Restock.create({
-      product_id: variant.product_id,
-      product_name: product?.name || "",
-      variant_id: variant.id,
-      size: String(variant.size),
-      supplier: product?.supplier || "",
-      quantity: Math.abs(moved),
-      cost_per_unit: cost,
-      total_cost: Math.abs(moved) * cost,
-      order_date: todayISO(),
-      status: "Received",
-      received_by: context.user.full_name || context.user.email,
-      received_date: todayISO(),
-      notes: `Quick ${moved > 0 ? "restock" : "adjustment"}: ${before} → ${after}`,
+      // Stock coming back in clears the "not restocking" flag on its own.
+      const patch = { quantity: after };
+      if (after > 0 && variant.ignore_low_stock) patch.ignore_low_stock = false;
+      await client.entities.ProductVariant.update(variant.id, patch);
+      await recomputeProduct(client, variant.product_id, holds);
+
+      const moved = after - before;
+      const cost = Number(product?.cost) || 0;
+      // Only positive additions create a Restock entry; downward count corrections
+      // are logged to Activity so restock totals and costs stay accurate.
+      if (moved > 0) {
+        await client.entities.Restock.create({
+          product_id: variant.product_id,
+          product_name: product?.name || "",
+          variant_id: variant.id,
+          size: String(variant.size),
+          supplier: product?.supplier || "",
+          quantity: moved,
+          cost_per_unit: cost,
+          total_cost: moved * cost,
+          order_date: todayISO(),
+          status: "Received",
+          received_by: context.user.full_name || context.user.email,
+          received_date: todayISO(),
+          notes: `Quick restock: ${before} → ${after}`,
+        });
+      }
+      await logActivity(
+        client,
+        context.user,
+        "Stock adjusted",
+        "ProductVariant",
+        variant.id,
+        `${product?.name || "Item"} size ${variant.size}: ${before} → ${after}`,
+      );
+      return { quantity: after, ignore_low_stock: Boolean(patch.ignore_low_stock ?? variant.ignore_low_stock) };
     });
-    await logActivity(
-      client,
-      context.user,
-      "Stock adjusted",
-      "ProductVariant",
-      variant.id,
-      `${product?.name || "Item"} size ${variant.size}: ${before} → ${after}`,
-    );
-    return { quantity: after, ignore_low_stock: Boolean(patch.ignore_low_stock ?? variant.ignore_low_stock) };
   });
 
 // "Not restocking" is a per-size decision: the size drops off the running-low
@@ -1962,35 +2042,48 @@ export const setVariantQuantities = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
-    const wanted = new Map(data.items.map((item) => [item.variant_id, item.quantity]));
-    const variants = arr(
-      await client.entities.ProductVariant.filter({ id: { $in: [...wanted.keys()] } }, { limit: 5000 }),
-    );
-    let changed = 0;
-    const touched = new Set();
-    for (const variant of variants) {
-      const next = wanted.get(variant.id);
-      const before = Number(variant.quantity) || 0;
-      if (next === undefined || next === before) continue;
-      const patch = { quantity: next };
-      if (next > 0 && variant.ignore_low_stock) patch.ignore_low_stock = false;
-      await client.entities.ProductVariant.update(variant.id, patch);
-      changed += 1;
-      touched.add(variant.product_id);
-    }
-    if (touched.size) {
-      const holds = await loadHolds(client);
-      for (const productId of touched) await recomputeProduct(client, productId, holds);
-      await logActivity(
-        client,
-        context.user,
-        "Stock adjusted",
-        "ProductVariant",
-        "",
-        changed + (changed === 1 ? " size" : " sizes") + " set from the style view",
+    return withTransaction(STOCK_LOCK_KEY, async () => {
+      const wanted = new Map(data.items.map((item) => [item.variant_id, item.quantity]));
+      const variants = arr(
+        await client.entities.ProductVariant.filter({ id: { $in: [...wanted.keys()] } }, { limit: 5000 }),
       );
-    }
-    return { changed };
+      const holds = await loadHolds(client);
+      for (const variant of variants) {
+        const next = wanted.get(variant.id);
+        const before = Number(variant.quantity) || 0;
+        if (next === undefined || next === before) continue;
+        const reserved = holds.get(variant.id) || 0;
+        if (next < reserved) {
+          throw new Error(
+            `Can't set Size ${variant.size} to ${next} — ${reserved} ${reserved === 1 ? "is" : "are"} reserved for an active meetup. Cancel or change the meetup first.`,
+          );
+        }
+      }
+      let changed = 0;
+      const touched = new Set();
+      for (const variant of variants) {
+        const next = wanted.get(variant.id);
+        const before = Number(variant.quantity) || 0;
+        if (next === undefined || next === before) continue;
+        const patch = { quantity: next };
+        if (next > 0 && variant.ignore_low_stock) patch.ignore_low_stock = false;
+        await client.entities.ProductVariant.update(variant.id, patch);
+        changed += 1;
+        touched.add(variant.product_id);
+      }
+      if (touched.size) {
+        for (const productId of touched) await recomputeProduct(client, productId, holds);
+        await logActivity(
+          client,
+          context.user,
+          "Stock adjusted",
+          "ProductVariant",
+          "",
+          changed + (changed === 1 ? " size" : " sizes") + " set from the style view",
+        );
+      }
+      return { changed };
+    });
   });
 
 // Adds another colorway to a style, copying the style's details (and cost)
@@ -2093,23 +2186,47 @@ export const deleteProductsBulk = createServerFn({ method: "POST" })
     const profile = requireTeam(context.user);
     if (!profile.isOwner) throw denied("Only the owner can delete products.");
     const client = svc;
-    const products = await loadProductsByIds(client, data.ids);
-    if (!products.length) return { colorways: 0, sizes: 0, styles: 0 };
-    const ids = products.map((p) => p.id);
-    const variants = await loadVariantsOf(client, ids);
-    await client.entities.ProductVariant.deleteMany({ product_id: { $in: ids } });
-    await client.entities.Product.deleteMany({ id: { $in: ids } });
-    const styles = new Set(products.map(styleKeyOf)).size;
-    const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
-    await logActivity(
-      client,
-      context.user,
-      "Bulk inventory deleted",
-      "Product",
-      "",
-      "Deleted " + plural(ids.length, "colorway") + " (" + plural(variants.length, "size") + ") across " + plural(styles, "style"),
-    );
-    return { colorways: ids.length, sizes: variants.length, styles };
+    return withTransaction(STOCK_LOCK_KEY, async () => {
+      const products = await loadProductsByIds(client, data.ids);
+      if (!products.length) return { colorways: 0, sizes: 0, styles: 0 };
+      const ids = products.map((p) => p.id);
+      const variants = await loadVariantsOf(client, ids);
+      const holds = await loadHolds(client);
+      const byProduct = new Map(products.map((p) => [p.id, p]));
+      const blockedIds = new Set();
+      for (const v of variants) {
+        if ((holds.get(v.id) || 0) > 0) blockedIds.add(v.product_id);
+      }
+      if (blockedIds.size > 0) {
+        const names = [...blockedIds].map((id) => {
+          const p = byProduct.get(id);
+          return p ? p.name + (p.color ? " (" + p.color + ")" : "") : id;
+        });
+        const shown = names.slice(0, 3).join(", ");
+        const extra = names.length > 3 ? ` and ${names.length - 3} more` : "";
+        throw new Error(
+          `Can't delete ${shown}${extra} — active meetup holds exist. Cancel or complete those meetups first.`,
+        );
+      }
+      await archiveToTrash(
+        client,
+        context.user,
+        products.map((p) => ({ product: p, variants: variants.filter((v) => v.product_id === p.id) })),
+      );
+      await client.entities.ProductVariant.deleteMany({ product_id: { $in: ids } });
+      await client.entities.Product.deleteMany({ id: { $in: ids } });
+      const styles = new Set(products.map(styleKeyOf)).size;
+      const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+      await logActivity(
+        client,
+        context.user,
+        "Bulk inventory deleted",
+        "Product",
+        "",
+        "Deleted " + plural(ids.length, "colorway") + " (" + plural(variants.length, "size") + ") across " + plural(styles, "style"),
+      );
+      return { colorways: ids.length, sizes: variants.length, styles };
+    });
   });
 
 // Removes several sizes at once. Same rule as removing one size: only a size
@@ -2286,7 +2403,7 @@ export const exportInventorySheet = createServerFn({ method: "GET" })
     return {
       rows,
       withCost,
-      shop_name: String(settings?.shop_name ?? "").trim() || "MidMo Sneakers",
+      shop_name: LOCKED_SHOP_NAME,
     };
   });
 
@@ -2515,5 +2632,204 @@ export const getSetupStatus = createServerFn({ method: "GET" })
       alertSet: Boolean(settings),
       hasInventory: arr(products).length > 0,
       helperAdded: helpers.length > 0,
+    };
+  });
+
+// ---------------------------------------------------------------------------
+// 7-day Trash / Undo bin for deleted colorways.
+const TRASH_DAYS = 7;
+const TRASH_MS = TRASH_DAYS * 86400000;
+
+const stripRecord = (record) => {
+  const { id, created_date, updated_date, ...rest } = record ?? {};
+  return rest;
+};
+
+async function archiveToTrash(client, user, entries) {
+  const deletedAt = nowISO();
+  const by = user?.full_name || user?.email || "Owner";
+  for (const { product, variants } of entries) {
+    if (!product?.id) continue;
+    await client.entities.TrashItem.create({
+      product_id: product.id,
+      product: { ...stripRecord(product), id: product.id, created_date: product.created_date ?? null },
+      variants: (variants ?? []).map((v) => ({ ...stripRecord(v), id: v.id })),
+      name: product.name || "",
+      brand: product.brand || "",
+      color: product.color || "",
+      deleted_at: deletedAt,
+      deleted_by: by,
+    });
+  }
+}
+
+async function purgeExpiredTrash(client) {
+  const cutoff = new Date(Date.now() - TRASH_MS).toISOString();
+  const rows = arr(await client.entities.TrashItem.list({ limit: 5000 }));
+  const expired = rows.filter((row) => String(row.deleted_at || "") < cutoff);
+  for (const row of expired) await client.entities.TrashItem.delete(row.id);
+  return rows.filter((row) => String(row.deleted_at || "") >= cutoff);
+}
+
+function requireOwner(context, message) {
+  const profile = requireTeam(context.user);
+  if (!profile.isOwner) throw denied(message);
+  return profile;
+}
+
+export const listTrash = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    requireOwner(context, "Only the owner can see recently deleted items.");
+    const client = svc;
+    const rows = await purgeExpiredTrash(client);
+    return rows
+      .sort((a, b) => String(b.deleted_at).localeCompare(String(a.deleted_at)))
+      .map((row) => {
+        const age = Date.now() - Date.parse(row.deleted_at);
+        return {
+          id: row.id,
+          name: row.name || row.product?.name || "Item",
+          brand: row.brand || "",
+          color: row.color || "",
+          sizes: (row.variants ?? []).length,
+          units: (row.variants ?? []).reduce((s, v) => s + (Number(v.quantity) || 0), 0),
+          deleted_at: row.deleted_at,
+          deleted_by: row.deleted_by || "",
+          days_left: Math.max(1, Math.ceil((TRASH_MS - age) / 86400000)),
+        };
+      });
+  });
+
+async function restoreRecord(entity, id, data, createdDate) {
+  const sql = await getSql();
+  const existing = await sql.query("SELECT id FROM records WHERE entity = $1 AND id = $2", [entity, String(id)]);
+  if (existing.length) return false;
+  await sql.query(
+    "INSERT INTO records (entity, id, data, created_date) VALUES ($1, $2, $3::jsonb, COALESCE($4::timestamptz, now()))",
+    [entity, String(id), JSON.stringify(data), createdDate || null],
+  );
+  return true;
+}
+
+export const restoreTrashItem = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ id: z.string().min(1) }))
+  .handler(async ({ data, context }) => {
+    requireOwner(context, "Only the owner can restore deleted items.");
+    const client = svc;
+    return withTransaction(STOCK_LOCK_KEY, async () => {
+      const row = await client.entities.TrashItem.get(data.id);
+      const product = row.product ?? {};
+      const productId = row.product_id || product.id;
+      if (!productId) throw new Error("That deleted item can't be restored.");
+      const { id: _pid, created_date: created, ...productData } = product;
+      const inserted = await restoreRecord("Product", productId, productData, created);
+      if (!inserted) throw new Error("That item is already back in inventory.");
+      for (const variant of row.variants ?? []) {
+        const { id: variantId, ...variantData } = variant;
+        if (variantId) await restoreRecord("ProductVariant", variantId, { ...variantData, product_id: productId }, null);
+      }
+      await recomputeProduct(client, productId);
+      await client.entities.TrashItem.delete(row.id);
+      await logActivity(client, context.user, "Product restored", "Product", productId, row.name || "");
+      return { ok: true, product_id: productId };
+    });
+  });
+
+export const deleteTrashItem = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(z.object({ id: z.string().min(1) }))
+  .handler(async ({ data, context }) => {
+    requireOwner(context, "Only the owner can empty the trash.");
+    await svc.entities.TrashItem.delete(data.id);
+    return { ok: true };
+  });
+
+export const emptyTrash = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    requireOwner(context, "Only the owner can empty the trash.");
+    const res = await svc.entities.TrashItem.deleteMany({});
+    return { deleted: res?.deleted ?? 0 };
+  });
+
+// ---------------------------------------------------------------------------
+// Per-size restock target ("keep 2 of each").
+export const setVariantTarget = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      variant_id: z.string().min(1),
+      target_qty: z.coerce.number().int().min(0).max(10000),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const saved = await svc.entities.ProductVariant.update(data.variant_id, { target_qty: data.target_qty });
+    return { ok: true, id: saved.id, target_qty: Number(saved.target_qty) || 0 };
+  });
+
+// ---------------------------------------------------------------------------
+// Owner-only end-of-day recap (Central time day).
+export const getDailyRecap = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.canViewFinancials) throw denied("Only the owner can see the daily recap.");
+    const client = svc;
+    const day = todayISO();
+    const [sales, meetups, products, variants, settings] = await Promise.all([
+      client.entities.Sale.filter({ sale_date: day }, { limit: 2000 }),
+      client.entities.Meetup.filter({ date: day }, { limit: 500 }),
+      client.entities.Product.list({ limit: 5000 }),
+      client.entities.ProductVariant.list({ limit: 20000 }),
+      getSettings(client),
+    ]);
+    const done = arr(sales).filter((s) => s.status !== "reversed");
+    const revenue = done.reduce((s, sale) => s + (Number(sale.sale_price) || 0) * (Number(sale.quantity) || 0), 0);
+    const profit = done.reduce((s, sale) => s + (Number(sale.gross_profit) || 0), 0);
+    const units = done.reduce((s, sale) => s + (Number(sale.quantity) || 0), 0);
+    const byMethod = new Map();
+    for (const sale of done) {
+      const key = String(sale.payment_method || "Other").trim() || "Other";
+      const cur = byMethod.get(key) ?? { method: key, amount: 0, units: 0 };
+      cur.amount += (Number(sale.sale_price) || 0) * (Number(sale.quantity) || 0);
+      cur.units += Number(sale.quantity) || 0;
+      byMethod.set(key, cur);
+    }
+    const dayMeetups = arr(meetups);
+    const countStatus = (status) => dayMeetups.filter((m) => m.status === status).length;
+    const held = holdsByVariant(
+      arr(await client.entities.Meetup.filter({ status: { $in: HOLDS_STOCK } }, { limit: 1000 })),
+    );
+    const productById = new Map(arr(products).map((p) => [p.id, p]));
+    const fallback = Number(settings?.low_stock_threshold) || 1;
+    let low = 0;
+    let out = 0;
+    for (const v of arr(variants)) {
+      const product = productById.get(v.product_id);
+      if (!product || v.ignore_low_stock) continue;
+      const available = (Number(v.quantity) || 0) - (held.get(v.id) || 0);
+      const threshold = Number(product.low_stock_threshold) || fallback;
+      if (available <= 0) out += 1;
+      else if (available <= threshold) low += 1;
+    }
+    return {
+      date: day,
+      revenue,
+      profit,
+      units,
+      orders: new Set(done.map((s) => s.order_id || s.id)).size,
+      methods: [...byMethod.values()].sort((a, b) => b.amount - a.amount),
+      meetups: {
+        completed: countStatus("Completed"),
+        scheduled: dayMeetups.filter((m) => HOLDS_STOCK.includes(m.status)).length,
+        noShow: countStatus("No-show"),
+        canceled: countStatus("Canceled"),
+      },
+      lowStock: low,
+      outOfStock: out,
+      shop_name: LOCKED_SHOP_NAME,
     };
   });

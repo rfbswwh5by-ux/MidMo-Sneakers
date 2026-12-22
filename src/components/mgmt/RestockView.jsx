@@ -7,6 +7,7 @@ import { useAccess } from "@/lib/access";
 import { receiveDelivery } from "@/lib/server-fns";
 import { friendlyError, markStale } from "@/lib/sync";
 import { cn } from "@/lib/utils";
+import BarcodeScanButton from "@/components/mgmt/BarcodeScanButton";
 
 const box =
   "h-9 rounded-lg border border-border bg-white px-2.5 text-[16px] sm:text-sm outline-none focus:border-primary";
@@ -97,6 +98,15 @@ export default function RestockView() {
           onChange={(e) => setTerm(e.target.value)}
           placeholder="Search products, brands, SKUs"
           className="h-11 w-full rounded-xl border border-border bg-white pl-11 pr-4 text-[16px] sm:text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
+        />
+      </div>
+      <div className="mt-2 flex justify-end">
+        <BarcodeScanButton
+          label="Scan barcode / SKU"
+          onMatch={(hit) => {
+            setOpenId(hit.product.id);
+            setTerm(hit.variant?.sku || hit.product.sku || hit.product.name);
+          }}
         />
       </div>
 

@@ -1,8 +1,15 @@
 import { useMemo, useState } from "react";
-import { CheckCircle2, PackageCheck } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { CalendarClock, CalendarPlus, CheckCircle2, PackageCheck } from "lucide-react";
 import PrepRow from "@/components/mgmt/PrepRow";
+import { formatDate } from "@/lib/format";
 import { prepLines, readGrabbed, readReady, writeGrabbed, writeReady } from "@/lib/packing";
 import { cn } from "@/lib/utils";
+import { useQueryClient } from "@tanstack/react-query";
+import MeetupQuickActions from "@/components/mgmt/MeetupQuickActions";
+import SaleDialog from "@/components/mgmt/SaleDialog";
+import { formatTime, todayISO } from "@/lib/format";
+import { markStale } from "@/lib/sync";
 
 // Today's pulls, checked off one unit at a time. Everything still to grab stays
 // at the top and what's already in the bag drops into its own group below.
@@ -24,6 +31,70 @@ export default function PrepBoard({ meetups, day, loading }) {
     setGrabbed(next);
   };
 
+  const queryClient = useQueryClient();
+  const [saleMeetup, setSaleMeetup] = useState(null);
+  const salePrefill = saleMeetup
+    ? {
+        meetup_id: saleMeetup.id,
+        customer_name: saleMeetup.customer_name,
+        notes: saleMeetup.notes || "",
+        date: todayISO(),
+        payment_method: saleMeetup.payment_method || "",
+        meetup_location: saleMeetup.location || "",
+        meetup_time: saleMeetup.time || "",
+        payment_status: "Paid",
+        lines: (saleMeetup.items ?? []).map((item) => ({
+          product_id: item.product_id,
+          variant_id: item.variant_id,
+          product_name: item.product_name,
+          size: item.size,
+          color: item.color || "",
+          quantity: Number(item.quantity) || 1,
+          price: Number(item.price) || 0,
+        })),
+      }
+    : null;
+  const saleDialog = (
+    <SaleDialog
+      open={Boolean(saleMeetup)}
+      onOpenChange={(open) => !open && setSaleMeetup(null)}
+      prefill={salePrefill}
+      onRecorded={() => {
+        setSaleMeetup(null);
+        queryClient.invalidateQueries({ queryKey: ["meetups"] });
+        markStale(queryClient, ["inventory", "dashboard", "sales", "reports"]);
+      }}
+    />
+  );
+  const meetupCards = meetups.length > 0 && (
+    <section className="mt-5" data-testid="prep-meetups">
+      <h2 className="text-sm font-bold">Today's meetups</h2>
+      <div className="mt-2 space-y-2">
+        {[...meetups]
+          .sort((a, b) => String(a.time || "99").localeCompare(String(b.time || "99")))
+          .map((meetup) => {
+            const units = (meetup.items ?? []).reduce((n, i) => n + (Number(i.quantity) || 1), 0);
+            return (
+            <article key={meetup.id} className="rounded-2xl border border-border bg-white p-3.5" data-testid="prep-meetup-card">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="break-words text-sm font-bold">{meetup.customer_name}</p>
+                  <p className="truncate text-xs text-muted-foreground">
+                    {[meetup.time ? formatTime(meetup.time) : "", meetup.location].filter(Boolean).join(" · ") || "No time or spot set"}
+                  </p>
+                </div>
+                <span className="shrink-0 text-[11px] font-semibold text-muted-foreground">
+                  {units} item{units === 1 ? "" : "s"}
+                </span>
+              </div>
+              <MeetupQuickActions meetup={meetup} onCompleteSale={setSaleMeetup} className="mt-2.5" />
+            </article>
+            );
+          })}
+      </div>
+    </section>
+  );
+
   const toggleHandoff = () => {
     const next = !handoff;
     writeReady(day, next);
@@ -42,14 +113,31 @@ export default function PrepBoard({ meetups, day, loading }) {
 
   if (lines.length === 0) {
     return (
-      <div className="rounded-2xl border border-border bg-white px-4 py-12 text-center">
+      <div className="rounded-2xl border border-border bg-white px-4 py-10 text-center" data-testid="prep-empty">
         <PackageCheck className="mx-auto h-7 w-7 text-muted-foreground/50" />
-        <p className="mt-2 text-sm font-semibold">Nothing to pack yet.</p>
+        <p className="mt-2 text-sm font-semibold">Nothing to pack for {formatDate(day)}.</p>
         <p className="mt-1 text-xs text-muted-foreground">
           {meetups.length === 0
-            ? "Schedule a meetup for today and its items show up here."
+            ? "Schedule a meetup for today and its items will show up right here."
             : "Today's open meetups don't have any items picked yet."}
         </p>
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          <Link
+            to="/meetups"
+            search={{ new: "1" }}
+            className="inline-flex h-10 items-center gap-1.5 rounded-full bg-primary px-4 text-xs font-semibold text-primary-foreground"
+          >
+            <CalendarPlus className="h-4 w-4" /> New meetup
+          </Link>
+          <Link
+            to="/meetups"
+            className="inline-flex h-10 items-center gap-1.5 rounded-full border border-border bg-white px-4 text-xs font-semibold text-foreground"
+          >
+            <CalendarClock className="h-4 w-4" /> View all meetups
+          </Link>
+        </div>
+        {meetupCards}
+        {saleDialog}
       </div>
     );
   }
@@ -142,6 +230,8 @@ export default function PrepBoard({ meetups, day, loading }) {
           </div>
         </section>
       )}
+      {meetupCards}
+      {saleDialog}
     </>
   );
 }

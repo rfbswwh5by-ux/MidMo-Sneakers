@@ -161,6 +161,7 @@ export function allLowOutRows(products = [], variants = [], defaultThreshold = 1
       onHand: Number(variant.quantity) || 0,
       reserved: Number(variant.reserved) || 0,
       sold30: 0,
+      target_qty: Number(variant.target_qty) || 0,
     });
   }
   return rows.sort(

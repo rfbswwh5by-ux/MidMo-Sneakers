@@ -19,6 +19,9 @@ import { cancelOrder, deleteOrder, deleteReversedOrder, markOrderPaid } from "@/
 import { PAYMENT_METHODS } from "@/lib/paymentMethods";
 import { DATE_FIELD, DATE_INPUT } from "@/lib/inputClasses";
 import { cn } from "@/lib/utils";
+import { ctDateStamp, shopNameOf, shopSlug } from "@/lib/spreadsheets";
+import { getBusinessSettings, getBuyerHistory } from "@/lib/server-fns";
+import BuyerHistoryCard from "@/components/mgmt/BuyerHistoryCard";
 
 export const Route = createFileRoute("/_authed/sales")({
   validateSearch: (search) => ({ new: search.new || undefined, q: typeof search.q === "string" ? search.q : undefined }),
@@ -49,6 +52,30 @@ function SalesPage() {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [confirm, setConfirm] = useState(null);
+
+  const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: () => getBusinessSettings() });
+  const [buyerHistory, setBuyerHistory] = useState(null);
+
+  // Repeat-buyer card: shown when the search matches a buyer's name.
+  useEffect(() => {
+    const name = term.trim();
+    if (name.length < 2) {
+      setBuyerHistory(null);
+      return undefined;
+    }
+    let live = true;
+    const timer = setTimeout(() => {
+      getBuyerHistory({ data: { name } })
+        .then((res) => {
+          if (live) setBuyerHistory(res && (res.orders > 0 || res.meetups > 0) ? { ...res, name } : null);
+        })
+        .catch(() => {});
+    }, 450);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [term]);
 
   const { data: sales = [], isLoading } = useQuery({
     queryKey: ["sales"],
@@ -192,7 +219,7 @@ function SalesPage() {
       sale.recorded_by || "",
       sale.status || "",
     ]);
-    downloadCsv(`midmo-sales-${new Date().toISOString().slice(0, 10)}.csv`, [header, ...body]);
+    downloadCsv(shopSlug(shopNameOf(settings)) + "-sales-" + ctDateStamp() + ".csv", [header, ...body]);
   };
 
   return (
@@ -293,6 +320,12 @@ function SalesPage() {
         </button>
       </div>
 
+      {buyerHistory && (
+        <div className="mt-3">
+          <BuyerHistoryCard history={buyerHistory} canViewFinancials={Boolean(profile.canViewFinancials)} name={buyerHistory.name} />
+        </div>
+      )}
+
       {error && <p className="mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{error}</p>}
 
       {isLoading ? (
@@ -302,13 +335,22 @@ function SalesPage() {
           <EmptyState
             icon={ReceiptText}
             title={sales.length === 0 ? "No sales yet." : "No sales match those filters."}
-            description={sales.length === 0 ? "Record an order and every item in it at once." : "Try a wider date range."}
+            description={sales.length === 0 ? "Record an order and every item in it at once." : "Try a wider date range or reset the filters."}
             action={
               sales.length === 0 ? (
                 <button type="button" onClick={() => setSaleOpen(true)} className="inline-flex h-11 items-center rounded-full bg-primary px-5 text-sm font-semibold text-primary-foreground">
                   Record a sale
                 </button>
-              ) : null
+              ) : (
+                <button
+                  type="button"
+                  data-testid="reset-filters"
+                  onClick={() => { setTerm(""); setMethod(""); setPay(""); setFrom(""); setTo(""); }}
+                  className="inline-flex h-11 items-center rounded-full bg-primary px-5 text-sm font-semibold text-primary-foreground"
+                >
+                  Reset filters
+                </button>
+              )
             }
           />
         </div>

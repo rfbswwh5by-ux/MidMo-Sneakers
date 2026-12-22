@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { BellRing, Download, Loader2, ShieldCheck, Smartphone, Store } from "lucide-react";
+import { BellRing, Download, Loader2, ShieldCheck, Smartphone } from "lucide-react";
 import PageHeader from "@/components/mgmt/PageHeader";
 import PeopleSection from "@/components/mgmt/PeopleSection";
 import HomeScreenHelp from "@/components/mgmt/HomeScreenHelp";
@@ -11,6 +11,9 @@ import { downloadCsv } from "@/lib/db";
 import { ctDateStamp, shopSlug } from "@/lib/spreadsheets";
 import { useAccess } from "@/lib/access";
 import { markStale } from "@/lib/sync";
+import { Link } from "@tanstack/react-router";
+import { BookOpen } from "lucide-react";
+import { TrashSection } from "@/components/mgmt/OwnerTools";
 
 export const Route = createFileRoute("/_authed/settings")({
   head: () => ({ meta: [{ title: "Settings — MidMo Sneakers" }] }),
@@ -29,12 +32,6 @@ function SettingsPage() {
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
 
-  const [shopName, setShopName] = useState("");
-  const [tagline, setTagline] = useState("");
-  const [brandSaving, setBrandSaving] = useState(false);
-  const [brandSaved, setBrandSaved] = useState(false);
-  const [brandError, setBrandError] = useState("");
-
   const [autoLock, setAutoLock] = useState("15");
   const [lockSaving, setLockSaving] = useState(false);
   const [lockSaved, setLockSaved] = useState(false);
@@ -46,8 +43,6 @@ function SettingsPage() {
   useEffect(() => {
     if (data) {
       setThreshold(String(data.low_stock_threshold ?? 1));
-      setShopName(data.shop_name || "");
-      setTagline(data.shop_tagline || "");
       setAutoLock(String(data.auto_lock_seconds ?? 15));
     }
   }, [data]);
@@ -68,28 +63,6 @@ function SettingsPage() {
       setError(err?.message || "Could not save your settings.");
     } finally {
       setSaving(false);
-    }
-  };
-
-  const saveBranding = async (e) => {
-    e.preventDefault();
-    setBrandError("");
-    setBrandSaved(false);
-    const value = Number(data?.low_stock_threshold ?? 1);
-    setBrandSaving(true);
-    try {
-      await saveBusinessSettings({
-        data: { low_stock_threshold: value, shop_name: shopName.trim(), shop_tagline: tagline.trim() },
-      });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["settings"] }),
-        queryClient.invalidateQueries({ queryKey: ["inventory"] }),
-      ]);
-      setBrandSaved(true);
-    } catch (err) {
-      setBrandError(err?.message || "Could not save your shop name.");
-    } finally {
-      setBrandSaving(false);
     }
   };
 
@@ -140,7 +113,22 @@ function SettingsPage() {
 
   return (
     <>
-      <PageHeader title="Settings" subtitle="Stock alerts, shop name, backups and who can get in" />
+      <PageHeader title="Settings" subtitle="Stock alerts, backups and who can get in" />
+
+      <Link
+        to="/guide"
+        data-testid="guide-link-settings"
+        className="mb-4 flex items-center gap-3 rounded-2xl border border-primary/25 bg-primary/5 px-4 py-3"
+      >
+        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
+          <BookOpen className="h-4 w-4" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-sm font-bold">How to use</span>
+          <span className="block truncate text-xs text-muted-foreground">Short plain-English guide to the whole app</span>
+        </span>
+        <span className="shrink-0 text-xs font-semibold text-primary">Open</span>
+      </Link>
 
       {isLoading ? (
         <div className="mt-4 h-40 animate-pulse rounded-2xl bg-white" />
@@ -154,91 +142,47 @@ function SettingsPage() {
               <h2 className="text-sm font-bold">Low stock alert</h2>
             </div>
 
-            <label className="mt-4 block">
-              <span className="mb-1.5 block text-xs font-semibold">Notify me when a size is at or below</span>
-              <input
-                value={threshold}
-                onChange={(e) => {
-                  setThreshold(e.target.value.replace(/[^0-9]/g, ""));
-                  setSaved(false);
-                }}
-                inputMode="numeric"
-                placeholder="1"
-                className={inputClass}
-              />
-            </label>
+            {profile.isOwner ? (
+              <>
+                <label className="mt-4 block">
+                  <span className="mb-1.5 block text-xs font-semibold">Notify me when a size is at or below</span>
+                  <input
+                    value={threshold}
+                    onChange={(e) => {
+                      setThreshold(e.target.value.replace(/[^0-9]/g, ""));
+                      setSaved(false);
+                    }}
+                    inputMode="numeric"
+                    placeholder="1"
+                    className={inputClass}
+                  />
+                </label>
 
-            <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-              Any size with this many (or fewer) available shows up under Low stock on your overview and as Low stock in
-              inventory. Products with their own threshold use that number instead.
-            </p>
+                <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+                  Any size with this many (or fewer) available shows up under Low stock on your overview and as Low stock in
+                  inventory. Products with their own threshold use that number instead.
+                </p>
 
-            {error && <p className="mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{error}</p>}
+                {error && <p className="mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{error}</p>}
 
-            <div className="mt-4 flex items-center gap-3">
-              <button
-                type="submit"
-                disabled={saving}
-                className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-full bg-primary text-sm font-bold text-primary-foreground disabled:opacity-60"
-              >
-                {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-                Save settings
-              </button>
-              {saved && <span className="text-xs font-semibold text-emerald-700">Saved</span>}
-            </div>
-          </form>
-
-          {profile?.isOwner && (
-            <form onSubmit={saveBranding} className="rounded-2xl border border-border bg-white p-4 sm:p-5" data-testid="shop-branding">
-              <div className="flex items-center gap-2">
-                <span className="grid h-9 w-9 place-items-center rounded-xl bg-primary/10 text-primary">
-                  <Store className="h-4 w-4" />
-                </span>
-                <h2 className="text-sm font-bold">Shop name</h2>
-              </div>
-              <label className="mt-4 block">
-                <span className="mb-1.5 block text-xs font-semibold">Shop name</span>
-                <input
-                  value={shopName}
-                  onChange={(e) => {
-                    setShopName(e.target.value);
-                    setBrandSaved(false);
-                  }}
-                  maxLength={60}
-                  placeholder="MidMo Sneakers"
-                  className={inputClass}
-                />
-              </label>
-              <label className="mt-3 block">
-                <span className="mb-1.5 block text-xs font-semibold">Short tagline (optional)</span>
-                <input
-                  value={tagline}
-                  onChange={(e) => {
-                    setTagline(e.target.value);
-                    setBrandSaved(false);
-                  }}
-                  maxLength={80}
-                  placeholder="Buy, Sell, Trade"
-                  className={inputClass}
-                />
-              </label>
-              <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-                Used on copied meetup texts and on restock and inventory spreadsheets. Leave blank to use "MidMo Sneakers".
+                <div className="mt-4 flex items-center gap-3">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-full bg-primary text-sm font-bold text-primary-foreground disabled:opacity-60"
+                  >
+                    {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+                    Save settings
+                  </button>
+                  {saved && <span className="text-xs font-semibold text-emerald-700">Saved</span>}
+                </div>
+              </>
+            ) : (
+              <p className="mt-3 rounded-xl bg-muted/50 px-3.5 py-2.5 text-xs font-medium text-foreground">
+                Low stock alert: {Number(data?.low_stock_threshold ?? 1)} or fewer available (managed by owner)
               </p>
-              {brandError && <p className="mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{brandError}</p>}
-              <div className="mt-4 flex items-center gap-3">
-                <button
-                  type="submit"
-                  disabled={brandSaving}
-                  className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-full bg-primary text-sm font-bold text-primary-foreground disabled:opacity-60"
-                >
-                  {brandSaving && <Loader2 className="h-4 w-4 animate-spin" />}
-                  Save shop name
-                </button>
-                {brandSaved && <span className="text-xs font-semibold text-emerald-700">Saved</span>}
-              </div>
-            </form>
-          )}
+            )}
+          </form>
 
           {profile?.isOwner && (
             <section className="rounded-2xl border border-border bg-white p-4 sm:p-5" data-testid="backup">
@@ -331,7 +275,22 @@ function SettingsPage() {
         </div>
       )}
 
-      <PeopleSection />
+      {profile?.isOwner && (
+        <div className="mt-4 space-y-4">
+          <TrashSection />
+        </div>
+      )}
+
+      {profile.canManageTeam ? (
+        <PeopleSection />
+      ) : (
+        <section className="mt-4 rounded-2xl border border-border bg-white p-4 sm:p-5">
+          <h2 className="text-sm font-bold">Team access</h2>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+            Only the owner can add or remove people.
+          </p>
+        </section>
+      )}
     </>
   );
 }

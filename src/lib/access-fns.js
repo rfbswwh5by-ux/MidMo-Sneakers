@@ -65,7 +65,15 @@ async function passwordTaken(people, passcode, exceptId) {
 
 export const getAccessState = createServerFn({ method: "GET" }).handler(async () => {
   const people = arr(await svc().entities.AccessPerson.list({ limit: 5 }));
-  return { hasPeople: people.length > 0, setupKeyConfigured: setupKeyConfigured() };
+  return {
+    hasPeople: people.length > 0,
+    setupKeyConfigured: setupKeyConfigured(),
+    // Branding is fixed to MidMo Sneakers; any leftover DB values are ignored.
+    shop_name: "MidMo Sneakers",
+    shop_tagline: "Buy, Sell, Trade",
+    shop_logo: "",
+    accent_color: "",
+  };
 });
 
 export const setupOwner = createServerFn({ method: "POST" })
@@ -162,7 +170,8 @@ export const getSession = createServerFn({ method: "GET" })
 
 export const getPeople = createServerFn({ method: "GET" })
   .middleware([requireAccess])
-  .handler(async () => {
+  .handler(async ({ context }) => {
+    if (!context.user.can_manage_team) throw fail("Only the owner can view the team list.", 403);
     const people = arr(await svc().entities.AccessPerson.list({ sort: "created_date", limit: 200 }));
     return people.map((person) => ({
       ...publicPerson(person),

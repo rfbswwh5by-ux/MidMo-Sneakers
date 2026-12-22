@@ -4,6 +4,7 @@ import { CalendarClock, CalendarPlus, CircleAlert, Package, PackagePlus, Receipt
 import GettingStarted from "@/components/mgmt/GettingStarted";
 import HomeScreenHelp from "@/components/mgmt/HomeScreenHelp";
 import StatCard from "@/components/mgmt/StatCard";
+import DailyRecapCard from "@/components/mgmt/DailyRecapCard";
 import { formatDate, formatTime, money } from "@/lib/format";
 import { useAccess } from "@/lib/access";
 import { getDashboard } from "@/lib/server-fns";
@@ -77,6 +78,7 @@ function OverviewPage() {
       </div>
 
       <GettingStarted isOwner={Boolean(profile.isOwner)} />
+      {profile.canViewFinancials && <DailyRecapCard />}
       <div className="hidden">
         <HomeScreenHelp compact />
       </div>
@@ -138,7 +140,16 @@ function OverviewPage() {
         />
         {profile.canViewFinancials ? (
           <>
-            <StatCard label="Inventory value" value={money(data.inventoryValue)} hint={`${money(data.retailValue)} at retail`} icon={ReceiptText} />
+            <StatCard
+              label="Inventory value"
+              value={money(data.inventoryValue)}
+              hint={
+                data.missingPriceCount > 0
+                  ? `${money(data.retailValue)} at retail · ${data.missingPriceCount} missing price`
+                  : `${money(data.retailValue)} at retail`
+              }
+              icon={ReceiptText}
+            />
             <StatCard label="Profit" value={money(data.profit30)} hint="last 30 days" icon={TrendingUp} />
           </>
         ) : (
@@ -200,7 +211,7 @@ function OverviewPage() {
                     </span>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-semibold">{item.name}</p>
-                      <p className="truncate text-xs text-muted-foreground">Size {item.size} · {item.available} available</p>
+                      <p className="truncate text-xs text-muted-foreground">{item.color ? `${item.color} · ` : ""}Size {item.size} · {item.available} available</p>
                     </div>
                   </Link>
                 </li>

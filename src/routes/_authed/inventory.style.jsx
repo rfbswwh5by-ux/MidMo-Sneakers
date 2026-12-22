@@ -21,6 +21,7 @@ import {
   deleteProductsBulk,
   deleteVariantsBulk,
   setVariantQuantities,
+  setVariantTarget,
   updateColorwayPricing,
   updateStyleBulk,
 } from "@/lib/server-fns";
@@ -784,7 +785,8 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
         {sizes.length === 0 ? (
           <li className="px-3 py-2 text-xs text-muted-foreground">No sizes yet.</li>
         ) : (
-          sizes.map((v) => {
+          sizes.map((v, idx) => {
+            const nextVariant = sizes[idx + 1];
             const left = availableOf(v);
             const res = Number(v.reserved) || 0;
             return (
@@ -799,7 +801,18 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
                   </span>
                 </div>
                 <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                  <StockStepper variant={v} />
+                  <StockStepper
+                    variant={v}
+                    onEnterNext={
+                      nextVariant
+                        ? () => {
+                            const nextEl = document.querySelector(`[data-stock-qty="${nextVariant.id}"]`);
+                            if (nextEl instanceof HTMLElement) nextEl.click();
+                          }
+                        : undefined
+                    }
+                  />
+                  <TargetQtyInput variant={v} onChanged={onChanged} />
                   <div className="ml-auto flex items-center gap-1.5">
                     {(Number(v.quantity) || 0) > 0 && (
                       <button
@@ -926,6 +939,54 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
   );
 }
 
+
+// Optional restock target for one size ("keep 2"). Used to pre-fill the
+// yellow "Qty to Order" column on the Order list spreadsheet.
+function TargetQtyInput({ variant, onChanged }) {
+  const saved = Number(variant.target_qty) > 0 ? String(Number(variant.target_qty)) : "";
+  const [value, setValue] = useState(saved);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setValue(saved);
+  }, [saved]);
+  const commit = async () => {
+    const next = value === "" ? 0 : Number(value);
+    if (!Number.isInteger(next) || next < 0 || String(next === 0 ? "" : next) === saved) {
+      setValue(saved);
+      return;
+    }
+    setBusy(true);
+    try {
+      await setVariantTarget({ data: { variant_id: variant.id, target_qty: next } });
+      await onChanged?.();
+    } catch {
+      setValue(saved);
+      toast.error("Couldn't save that target.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-muted-foreground" title="How many to keep in stock. Used on the Order list sheet.">
+      Target
+      <input
+        value={value}
+        onChange={(e) => setValue(e.target.value.replace(/[^0-9]/g, "").slice(0, 5))}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") e.currentTarget.blur();
+        }}
+        disabled={busy}
+        inputMode="numeric"
+        placeholder="–"
+        aria-label={"Target quantity for size " + variant.size}
+        data-testid="target-qty"
+        className="h-9 w-12 rounded-lg border border-border bg-white px-1 text-center text-[16px] sm:text-xs font-semibold text-foreground outline-none focus:border-primary"
+      />
+    </label>
+  );
+}
+
 function profitOf(product) {
   return round2((Number(product.price) || 0) - (Number(product.cost) || 0));
 }
@@ -1000,6 +1061,16 @@ function ColorwayPricing({ product, label, canViewFinancials, onChanged, onNotic
           <input
             value={st.price}
             onChange={change("price")}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (canViewFinancials) {
+                  e.currentTarget.closest("[data-pricing]")?.querySelector(`input[aria-label="${label} cost"]`)?.focus();
+                } else if (dirty) {
+                  save();
+                }
+              }
+            }}
             inputMode="decimal"
             aria-label={label + " price"}
             className={priceInputClass}
@@ -1011,6 +1082,12 @@ function ColorwayPricing({ product, label, canViewFinancials, onChanged, onNotic
             <input
               value={st.cost}
               onChange={change("cost")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.currentTarget.closest("[data-pricing]")?.querySelector(`input[aria-label="${label} profit"]`)?.focus();
+                }
+              }}
               inputMode="decimal"
               aria-label={label + " cost"}
               className={priceInputClass}
@@ -1023,6 +1100,12 @@ function ColorwayPricing({ product, label, canViewFinancials, onChanged, onNotic
             <input
               value={st.profit}
               onChange={change("profit")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (dirty) save();
+                }
+              }}
               inputMode="decimal"
               aria-label={label + " profit"}
               className={cn(priceInputClass, profitNum !== null && profitNum < 0 && "font-semibold text-red-600")}
