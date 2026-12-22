@@ -7,7 +7,14 @@ const ITERATIONS = 210000;
 const MAX_FAILURES = 5;
 const WINDOW_MS = 10 * 60 * 1000;
 const LOCK_MS = 15 * 60 * 1000;
-export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days; "Lock app" ends it sooner
+export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12h server cap; session cookie + lock-on-close end it sooner
+export const AUTO_LOCK_OPTIONS = [15, 60, 300, 0];
+export const DEFAULT_AUTO_LOCK_SECONDS = 15;
+
+export function normalizeAutoLockSeconds(value) {
+  const n = Number(value);
+  return AUTO_LOCK_OPTIONS.includes(n) ? n : DEFAULT_AUTO_LOCK_SECONDS;
+}
 export const SESSION_COOKIE = "midmo_session";
 
 const encoder = new TextEncoder();
@@ -91,12 +98,12 @@ export async function startSession(personId) {
   const token = randomHex(32);
   const expires = Date.now() + SESSION_TTL_MS;
   await db.AccessSession.create({ token_hash: await sha256Hex(token), person_id: personId, expires_at_ms: expires });
+  // True session cookie (no maxAge/expires) so closing the browser or PWA drops it.
   setCookie(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
     secure: isSecureRequest(),
     path: "/",
-    maxAge: Math.floor(SESSION_TTL_MS / 1000),
   });
   return token;
 }
@@ -124,7 +131,12 @@ export async function endSession() {
   const token = readSessionToken();
   if (token) await db.AccessSession.deleteMany({ token_hash: await sha256Hex(token) }).catch(() => null);
   try {
-    deleteCookie(SESSION_COOKIE, { path: "/" });
+    deleteCookie(SESSION_COOKIE, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: isSecureRequest(),
+      path: "/",
+    });
   } catch {
     // nothing to clear
   }

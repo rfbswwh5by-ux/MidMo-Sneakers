@@ -1617,11 +1617,14 @@ export const getBusinessSettings = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     requireTeam(context.user);
     const settings = await getSettings(svc);
+    const rawLock = Number(settings?.auto_lock_seconds);
+    const auto_lock_seconds = [0, 15, 60, 300].includes(rawLock) ? rawLock : 15;
     return {
       id: settings?.id ?? null,
       low_stock_threshold: Number(settings?.low_stock_threshold ?? 1),
       shop_name: String(settings?.shop_name ?? "").trim(),
       shop_tagline: String(settings?.shop_tagline ?? "").trim(),
+      auto_lock_seconds,
     };
   });
 
@@ -1632,6 +1635,7 @@ export const saveBusinessSettings = createServerFn({ method: "POST" })
       low_stock_threshold: z.coerce.number().int().min(0).max(1000),
       shop_name: z.string().max(60).optional(),
       shop_tagline: z.string().max(80).optional(),
+      auto_lock_seconds: z.coerce.number().int().refine((v) => [0, 15, 60, 300].includes(v), "Invalid auto-lock option.").optional(),
     }),
   )
   .handler(async ({ data, context }) => {
@@ -1642,6 +1646,7 @@ export const saveBusinessSettings = createServerFn({ method: "POST" })
     const ownerNow = staffProfile(context.user).isOwner;
     if (ownerNow && data.shop_name !== undefined) patch.shop_name = data.shop_name.trim();
     if (ownerNow && data.shop_tagline !== undefined) patch.shop_tagline = data.shop_tagline.trim();
+    if (ownerNow && data.auto_lock_seconds !== undefined) patch.auto_lock_seconds = data.auto_lock_seconds;
     const saved = settings
       ? await client.entities.Settings.update(settings.id, patch)
       : await client.entities.Settings.create(patch);
@@ -1653,11 +1658,13 @@ export const saveBusinessSettings = createServerFn({ method: "POST" })
       saved.id,
       `Low stock threshold: ${data.low_stock_threshold}`,
     );
+    const savedLock = Number(saved.auto_lock_seconds);
     return {
       id: saved.id,
       low_stock_threshold: Number(saved.low_stock_threshold),
       shop_name: String(saved.shop_name ?? "").trim(),
       shop_tagline: String(saved.shop_tagline ?? "").trim(),
+      auto_lock_seconds: [0, 15, 60, 300].includes(savedLock) ? savedLock : 15,
     };
   });
 

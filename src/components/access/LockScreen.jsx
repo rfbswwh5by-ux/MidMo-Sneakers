@@ -61,7 +61,7 @@ export default function LockScreen() {
     setBusy(true);
     try {
       const res = await setupOwner({ data: { name: name.trim(), passcode, setup_key: setupKey.trim() } });
-      unlock(null, res.person);
+      unlock(null, res.person, res.auto_lock_seconds);
     } catch (err) {
       setError(reasonFor(err) || "Could not set that up.");
       setBusy(false);
@@ -78,7 +78,7 @@ export default function LockScreen() {
     setBusy(true);
     try {
       const res = await recoverOwner({ data: { setup_key: setupKey.trim(), passcode } });
-      unlock(null, res.person);
+      unlock(null, res.person, res.auto_lock_seconds);
     } catch (err) {
       setError(reasonFor(err));
       setBusy(false);
@@ -94,7 +94,7 @@ export default function LockScreen() {
     setBusy(true);
     try {
       const res = await unlockWithPasscode({ data: { passcode } });
-      unlock(null, res.person);
+      unlock(null, res.person, res.auto_lock_seconds);
     } catch (err) {
       setError(reasonFor(err));
       setBusy(false);
@@ -260,6 +260,7 @@ export default function LockScreen() {
             >
               Owner forgot the password?
             </button>
+            <p className="pt-1 text-center text-[11px] text-muted-foreground">Locks automatically whenever you close the app.</p>
           </form>
         )}
       </div>

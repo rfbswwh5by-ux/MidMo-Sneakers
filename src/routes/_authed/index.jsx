@@ -149,11 +149,11 @@ function OverviewPage() {
         )}
       </div>
 
-      <div className="mt-6 grid gap-4 lg:grid-cols-2">
-        <section className="rounded-2xl border border-border bg-white">
-          <div className="flex items-center justify-between border-b border-border px-4 py-3">
-            <h2 className="text-sm font-bold">Recent sales</h2>
-            <Link to="/sales" className="text-xs font-semibold text-primary hover:underline">View all</Link>
+      <div className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <section className="min-w-0 overflow-hidden rounded-2xl border border-border bg-white">
+          <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+            <h2 className="min-w-0 truncate text-sm font-bold">Recent sales</h2>
+            <Link to="/sales" className="shrink-0 text-xs font-semibold text-primary hover:underline">View all</Link>
           </div>
           {data.recentSales.length === 0 ? (
             <div className="px-4 py-7 text-center">
@@ -165,8 +165,8 @@ function OverviewPage() {
           ) : (
             <ul className="divide-y divide-border">
               {data.recentSales.map((sale) => (
-                <li key={sale.id} className="flex items-center justify-between gap-3 px-4 py-3">
-                  <div className="min-w-0">
+                <li key={sale.id} className="flex min-w-0 items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-semibold">{sale.product_name}</p>
                     <p className="truncate text-xs text-muted-foreground">
                       Size {sale.size || "—"} · {formatDate(sale.sale_date)}
@@ -179,10 +179,10 @@ function OverviewPage() {
           )}
         </section>
 
-        <section className="rounded-2xl border border-border bg-white">
-          <div className="flex items-center justify-between border-b border-border px-4 py-3">
-            <h2 className="text-sm font-bold">Running low</h2>
-            <Link to="/inventory" className="text-xs font-semibold text-primary hover:underline">Inventory</Link>
+        <section className="min-w-0 overflow-hidden rounded-2xl border border-border bg-white">
+          <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+            <h2 className="min-w-0 truncate text-sm font-bold">Running low</h2>
+            <Link to="/inventory" className="shrink-0 text-xs font-semibold text-primary hover:underline">Inventory</Link>
           </div>
           {data.lowStock.length === 0 ? (
             <p className="px-4 py-8 text-center text-sm text-muted-foreground">Every size is stocked.</p>
@@ -200,7 +200,7 @@ function OverviewPage() {
                     </span>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-semibold">{item.name}</p>
-                      <p className="text-xs text-muted-foreground">Size {item.size} · {item.available} available</p>
+                      <p className="truncate text-xs text-muted-foreground">Size {item.size} · {item.available} available</p>
                     </div>
                   </Link>
                 </li>

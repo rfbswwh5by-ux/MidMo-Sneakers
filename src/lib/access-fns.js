@@ -11,6 +11,7 @@ import {
   endSession,
   hasPassword,
   hashPasscode,
+  normalizeAutoLockSeconds,
   recordFailure,
   setupKeyConfigured,
   setupKeyProblem,
@@ -31,6 +32,16 @@ const publicPerson = (person) => ({
 });
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
+
+async function readAutoLockSeconds() {
+  try {
+    const page = await svc().entities.Settings.list({ sort: "-created_date", limit: 1 });
+    const settings = arr(page)[0];
+    return normalizeAutoLockSeconds(settings?.auto_lock_seconds);
+  } catch {
+    return normalizeAutoLockSeconds(undefined);
+  }
+}
 
 async function checkSetupKey(setupKey) {
   const key = await clientKey("setup");
@@ -75,7 +86,7 @@ export const setupOwner = createServerFn({ method: "POST" })
     });
     await startSession(person.id);
 
-    return { person: publicPerson(person) };
+    return { person: publicPerson(person), auto_lock_seconds: await readAutoLockSeconds() };
   });
 
 export const unlockWithPasscode = createServerFn({ method: "POST" })
@@ -110,7 +121,7 @@ export const unlockWithPasscode = createServerFn({ method: "POST" })
     await clearFailures(attemptKey);
     await startSession(match.id);
 
-    return { person: publicPerson(match) };
+    return { person: publicPerson(match), auto_lock_seconds: await readAutoLockSeconds() };
   });
 
 // Lost owner password: the setup key lets the owner choose a new one. Every
@@ -134,7 +145,7 @@ export const recoverOwner = createServerFn({ method: "POST" })
     });
     await endAllSessions();
     await startSession(owner.id);
-    return { person: publicPerson({ ...owner, active: true }) };
+    return { person: publicPerson({ ...owner, active: true }), auto_lock_seconds: await readAutoLockSeconds() };
   });
 
 export const lockApp = createServerFn({ method: "POST" }).handler(async () => {
@@ -144,7 +155,10 @@ export const lockApp = createServerFn({ method: "POST" }).handler(async () => {
 
 export const getSession = createServerFn({ method: "GET" })
   .middleware([requireAccess])
-  .handler(async ({ context }) => ({ person: publicPerson(context.person) }));
+  .handler(async ({ context }) => ({
+    person: publicPerson(context.person),
+    auto_lock_seconds: await readAutoLockSeconds(),
+  }));
 
 export const getPeople = createServerFn({ method: "GET" })
   .middleware([requireAccess])
