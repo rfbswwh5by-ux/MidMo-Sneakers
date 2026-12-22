@@ -1026,6 +1026,8 @@ export const importInventory = createServerFn({ method: "POST" })
             condition: z.string().optional(),
             description: z.string().optional(),
             visibility: z.string().optional(),
+            // Photo link for this color. Blank = keep the current photo.
+            photo_url: z.string().max(2000).optional(),
           }),
         )
         .min(1)
@@ -1064,6 +1066,22 @@ export const importInventory = createServerFn({ method: "POST" })
     let productsCreated = 0;
     let variantsCreated = 0;
     let updated = 0;
+    const photoDone = new Set();
+    let photosUpdated = 0;
+    let photosSkipped = 0;
+    // colorway key -> first valid photo link in the sheet (blank never clears a photo)
+    const photoByKey = new Map();
+    for (const row of data.rows) {
+      const raw = String(row.photo_url ?? "").trim();
+      if (!raw) continue;
+      const clean = safePhotoUrl(raw);
+      if (!clean) {
+        photosSkipped += 1;
+        continue;
+      }
+      const key = colorwayKey(row.name, row.brand, row.color);
+      if (!photoByKey.has(key)) photoByKey.set(key, clean);
+    }
     const touched = new Set();
 
     for (const row of data.rows) {
@@ -1083,9 +1101,10 @@ export const importInventory = createServerFn({ method: "POST" })
           cost: canCost ? row.cost ?? 0 : 0,
           price: row.price,
           visibility: row.visibility === "hidden" ? "hidden" : "public",
-          images: [],
+          images: photoByKey.has(key) ? [photoByKey.get(key)] : [],
           availability: row.quantity > 0 ? "available" : "sold",
         });
+        if (photoByKey.has(key)) photosUpdated += 1;
         productByKey.set(key, product);
         productsCreated += 1;
       }
@@ -1116,6 +1135,19 @@ export const importInventory = createServerFn({ method: "POST" })
       }
       touched.add(product.id);
 
+      // Photos: a link in the sheet becomes the main photo; blank keeps the current one.
+      if (existingProduct && photoByKey.has(key) && !photoDone.has(key)) {
+        photoDone.add(key);
+        const url = photoByKey.get(key);
+        const current = Array.isArray(product.images) ? product.images.filter((u) => typeof u === "string" && u) : [];
+        if (current[0] !== url) {
+          const saved = await client.entities.Product.update(product.id, { images: [url, ...current.filter((u) => u !== url)] });
+          productByKey.set(key, saved);
+          product = saved;
+          photosUpdated += 1;
+        }
+      }
+
       // "Match the sheet": price (and cost, for people who can see it) follow the sheet.
       if (!addMode && existingProduct) {
         const patch = {};
@@ -1144,7 +1176,7 @@ export const importInventory = createServerFn({ method: "POST" })
       "",
       `${created} rows imported · ${productsCreated} colorways added · ${variantsCreated} sizes added · ${updated} sizes updated`,
     );
-    return { created, productsCreated, variantsCreated, updated };
+    return { created, productsCreated, variantsCreated, updated, photosUpdated, photosSkipped };
   });
 
 const isBlank = (value) =>
@@ -2176,6 +2208,18 @@ export const duplicateColorway = createServerFn({ method: "POST" })
   });
 
 // ---------------------------------------------------------------------------
+// Only normal web links can be used as photos.
+function safePhotoUrl(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw || raw.length > 2000) return "";
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:" ? raw : "";
+  } catch {
+    return "";
+  }
+}
+
 // Spreadsheet export of the current inventory (Import dialog + Settings backup).
 // One row per size. Cost is only included for people with financial access.
 // ---------------------------------------------------------------------------
@@ -2206,6 +2250,8 @@ export const exportInventorySheet = createServerFn({ method: "GET" })
         color: p.color || "",
         price: Number(p.price) || 0,
         notes: p.description || "",
+        // Main photo of this color (the first one). Extra photos stay in the app.
+        photo: Array.isArray(p.images) ? String(p.images.find((u) => typeof u === "string" && u.trim()) || "") : "",
       };
       if (withCost) base.cost = Number(p.cost) || 0;
       if (list.length === 0) {
@@ -2277,6 +2323,7 @@ export const previewInventoryImport = createServerFn({ method: "POST" })
             quantity: z.coerce.number().min(0),
             price: z.coerce.number().min(0),
             cost: z.coerce.number().min(0).optional(),
+            photo_url: z.string().max(2000).optional(),
           }),
         )
         .min(1)
@@ -2308,6 +2355,25 @@ export const previewInventoryImport = createServerFn({ method: "POST" })
     let updated = 0;
     let unchanged = 0;
     let matched = 0;
+    const photoKeys = new Map();
+    let photosSkipped = 0;
+    for (const row of data.rows) {
+      const raw = String(row.photo_url ?? "").trim();
+      if (!raw) continue;
+      const clean = safePhotoUrl(raw);
+      if (!clean) {
+        photosSkipped += 1;
+        continue;
+      }
+      const key = colorwayKey(row.name, row.brand, row.color);
+      if (!photoKeys.has(key)) photoKeys.set(key, clean);
+    }
+    let photosToUpdate = 0;
+    for (const [key, url] of photoKeys) {
+      const product = productByKey.get(key);
+      const current = product && Array.isArray(product.images) ? product.images.filter(Boolean) : [];
+      if (!product || current[0] !== url) photosToUpdate += 1;
+    }
     for (const row of data.rows) {
       const product = productByKey.get(colorwayKey(row.name, row.brand, row.color));
       const existing = product ? sizesByProduct.get(product.id)?.get(norm(row.size)) : undefined;
@@ -2327,7 +2393,7 @@ export const previewInventoryImport = createServerFn({ method: "POST" })
       if (qtyChanged || priceChanged || costChanged) updated += 1;
       else unchanged += 1;
     }
-    return { added, updated, unchanged, matched, total: data.rows.length };
+    return { added, updated, unchanged, matched, total: data.rows.length, photosToUpdate, photosSkipped };
   });
 
 // Universal search across styles/colors/sizes, buyers, meetups and sales.

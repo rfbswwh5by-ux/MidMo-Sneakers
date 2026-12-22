@@ -126,60 +126,64 @@ export default function PeopleSection() {
       ) : (
         <ul className="mt-3 divide-y divide-border rounded-xl border border-border">
           {people.map((item) => (
-            <li key={item.id} className="flex items-center gap-3 px-3 py-2.5">
-              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary/10 text-xs font-bold text-primary">
-                {initials(item.name)}
-              </span>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-semibold">{item.name}</p>
-                <p className="text-[11px] text-muted-foreground">
-                  {ROLE_LABELS[item.role] || "Partner"}
-                  {item.can_view_reports ? " · sees reports" : ""}
-                </p>
+            <li key={item.id} className="flex flex-wrap items-center gap-x-2.5 gap-y-2 px-3 py-2.5">
+              <div className="flex min-w-[140px] flex-1 items-center gap-2.5">
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary/10 text-xs font-bold text-primary">
+                  {initials(item.name)}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-semibold">{item.name}</p>
+                  <p className="truncate text-[11px] text-muted-foreground">
+                    {ROLE_LABELS[item.role] || "Partner"}
+                    {item.can_view_reports ? " · sees reports" : ""}
+                  </p>
+                </div>
               </div>
-              <span className="shrink-0 rounded-full bg-muted px-2.5 py-1 text-[11px] font-semibold text-muted-foreground">
-                {item.has_password ? "Password set" : "No password"}
-              </span>
-              {profile.canManageTeam && (
-                <>
-                  {item.role !== "owner" && item.id !== person?.id && (
+              <div className="ml-auto flex shrink-0 items-center gap-1">
+                <span className="shrink-0 rounded-full bg-muted px-2.5 py-1 text-[11px] font-semibold text-muted-foreground">
+                  {item.has_password ? "Password set" : "No password"}
+                </span>
+                {profile.canManageTeam && (
+                  <>
+                    {item.role !== "owner" && item.id !== person?.id && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTransferring(item);
+                          setError("");
+                          setMessage("");
+                        }}
+                        className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-muted-foreground transition hover:bg-muted hover:text-primary"
+                        aria-label={`Make ${item.name} the owner`}
+                      >
+                        <Crown className="h-4 w-4" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
-                        setTransferring(item);
+                        setChanging(item);
+                        setNewCode("");
                         setError("");
-                        setMessage("");
                       }}
-                      className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-muted-foreground transition hover:text-primary"
-                      aria-label={`Make ${item.name} the owner`}
+                      className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-muted-foreground transition hover:bg-muted hover:text-primary"
+                      aria-label={`Change password for ${item.name}`}
                     >
-                      <Crown className="h-3.5 w-3.5" />
+                      <KeyRound className="h-4 w-4" />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setChanging(item);
-                      setNewCode("");
-                      setError("");
-                    }}
-                    className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-muted-foreground transition hover:text-primary"
-                    aria-label={`Change password for ${item.name}`}
-                  >
-                    <KeyRound className="h-3.5 w-3.5" />
-                  </button>
-                  {item.id !== person?.id && (
-                    <button
-                      type="button"
-                      onClick={() => setRemoving(item)}
-                      className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-muted-foreground transition hover:text-red-600"
-                      aria-label={`Remove ${item.name}`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </>
-              )}
+                    {item.id !== person?.id && (
+                      <button
+                        type="button"
+                        onClick={() => setRemoving(item)}
+                        className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-muted-foreground transition hover:bg-muted hover:text-red-600"
+                        aria-label={`Remove ${item.name}`}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
             </li>
           ))}
         </ul>

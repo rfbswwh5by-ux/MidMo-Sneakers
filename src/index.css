@@ -53,7 +53,7 @@
     -webkit-tap-highlight-color: transparent;
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
-    overflow-x: hidden;
+    overflow-x: clip;
   }
 
   body {
@@ -122,6 +122,17 @@
 
   /* Room for the fixed bottom bar plus the iPhone home indicator. */
   .pb-safe-nav {
-    padding-bottom: calc(7rem + env(safe-area-inset-bottom));
+    padding-bottom: calc(8.5rem + env(safe-area-inset-bottom));
+  }
+}
+
+/* Keep all text/date/time/select/textarea fields at 16px on phones in both
+   portrait and landscape so iOS Safari never auto-zooms on focus. Placed
+   outside @layer so it beats sm:text-sm on landscape phones (e.g. 844x390). */
+@media (max-width: 639px), (max-height: 500px), (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  select:not([multiple]),
+  textarea:not([hidden]) {
+    font-size: 16px !important;
   }
 }

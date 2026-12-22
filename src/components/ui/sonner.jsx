@@ -10,6 +10,9 @@ const Toaster = ({
   return (
     (<Sonner
       theme={theme}
+      position="top-center"
+      offset="4.25rem"
+      mobileOffset={{ top: "4.25rem", left: "12px", right: "12px" }}
       className="toaster group"
       toastOptions={{
         classNames: {

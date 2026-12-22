@@ -11,14 +11,15 @@ import {
 import { useAccess } from "@/lib/access";
 import { downloadCsv } from "@/lib/db";
 import { exportInventorySheet, importInventory, mergeDuplicateColorways, previewInventoryImport } from "@/lib/server-fns";
+import { uploadProductImage } from "@/lib/upload-fns";
 import { ctDateStamp, downloadXlsx, readSpreadsheetFile, shopSlug } from "@/lib/spreadsheets";
 import { markStale } from "@/lib/sync";
 import { cn } from "@/lib/utils";
 
 const TEMPLATE = [
-  ["Style", "Brand", "Category", "Color", "Size", "Quantity", "Price", "Cost", "SKU", "Notes"],
-  ["Air Jordan 1 High OG", "Nike", "Sneakers", "Red / White", "10", "1", "320", "240", "AJ1-LF-10", ""],
-  ["MidMo Logo Tee", "MidMo", "Clothing", "Black", "L", "3", "28", "8", "TEE-L", ""],
+  ["Style", "Brand", "Category", "Color", "Size", "Quantity", "Price", "Cost", "SKU", "Notes", "Photo URL"],
+  ["Air Jordan 1 High OG", "Nike", "Sneakers", "Red / White", "10", "1", "320", "240", "AJ1-LF-10", "", ""],
+  ["MidMo Logo Tee", "MidMo", "Clothing", "Black", "L", "3", "28", "8", "TEE-L", "", ""],
 ];
 
 const ALIASES = {
@@ -34,6 +35,7 @@ const ALIASES = {
   color: ["color", "colour"],
   condition: ["condition"],
   description: ["description", "notes"],
+  photo: ["photo url", "photo", "image url", "image", "picture", "picture url", "img", "img url", "photo link", "image link"],
   visibility: ["visibility", "public", "visible"],
 };
 
@@ -45,7 +47,7 @@ const HEADER_STYLE = { fontWeight: "bold", backgroundColor: "#2F54EB", textColor
 // Turns the server's inventory rows into a styled workbook (+ Instructions tab).
 async function downloadInventoryWorkbook(sheet, suffix) {
   const withCost = Boolean(sheet.withCost);
-  const headers = ["Style", "Brand", "Category", "Color", "Size", "Quantity", "Price", ...(withCost ? ["Cost"] : []), "SKU", "Notes"];
+  const headers = ["Style", "Brand", "Category", "Color", "Size", "Quantity", "Price", ...(withCost ? ["Cost"] : []), "SKU", "Notes", "Photo URL"];
   const rows = [
     headers.map((h) => ({ value: h, ...HEADER_STYLE })),
     ...sheet.rows.map((r) => [
@@ -59,9 +61,10 @@ async function downloadInventoryWorkbook(sheet, suffix) {
       ...(withCost ? [{ value: Number(r.cost) || 0, type: Number, format: "0.00" }] : []),
       { value: r.sku || "", type: String },
       { value: r.notes || "", type: String },
+      { value: r.photo || "", type: String },
     ]),
   ];
-  const widths = [30, 16, 14, 20, 9, 11, 10, ...(withCost ? [10] : []), 16, 30].map((width) => ({ width }));
+  const widths = [30, 16, 14, 20, 9, 11, 10, ...(withCost ? [10] : []), 16, 30, 40].map((width) => ({ width }));
   const instructions = [
     [{ value: "How to use this sheet", fontWeight: "bold", fontSize: 14 }],
     [""],
@@ -71,6 +74,13 @@ async function downloadInventoryWorkbook(sheet, suffix) {
     ["4. Don't rename the column titles in the first row."],
     ["5. Save the file, open Import stock in the app, choose this file, pick \"Update counts to match sheet\", then confirm."],
     ["6. Got a new shipment? Choose \"Add sheet quantities on top\" instead, and the numbers are added to your stock."],
+    [""],
+    [{ value: "Adding pictures", fontWeight: "bold" }],
+    ["Two easy ways to add a picture to an item:"],
+    ["A. Paste a direct image link (starts with https://) into the Photo URL column. Works in .xlsx and .csv."],
+    ["B. Or put a picture on that item's row in Excel (Insert > Pictures) and save as .xlsx. When you upload it again, the picture is attached to that item automatically (photo storage must be connected)."],
+    ["Google Sheets: use a Photo URL link, or download the sheet as .xlsx (File > Download > Microsoft Excel) before uploading pictures placed in the sheet."],
+    ["Leaving Photo URL blank never removes a picture that is already on the item."],
     ...(withCost ? [] : [["", ""]]),
     ...(withCost ? [] : [["Cost is private to the owner and isn't included in this sheet."]]),
   ].map((row) => row.map((cell) => (typeof cell === "string" ? { value: cell, type: String, wrap: true } : cell)));
@@ -90,9 +100,9 @@ async function downloadInventoryWorkbook(sheet, suffix) {
 function inventoryCsvRows(sheet) {
   const withCost = Boolean(sheet.withCost);
   return [
-    ["Style", "Brand", "Category", "Color", "Size", "Quantity", "Price", ...(withCost ? ["Cost"] : []), "SKU", "Notes"],
+    ["Style", "Brand", "Category", "Color", "Size", "Quantity", "Price", ...(withCost ? ["Cost"] : []), "SKU", "Notes", "Photo URL"],
     ...sheet.rows.map((r) => [
-      r.style, r.brand, r.category, r.color, r.size, r.quantity, r.price, ...(withCost ? [r.cost] : []), r.sku, r.notes,
+      r.style, r.brand, r.category, r.color, r.size, r.quantity, r.price, ...(withCost ? [r.cost] : []), r.sku, r.notes, r.photo || "",
     ]),
   ];
 }
@@ -182,7 +192,22 @@ export default function ImportDialog({ open, onOpenChange }) {
         const index = header.findIndex((h) => aliases.includes(String(h).toLowerCase().trim()));
         if (index >= 0) nextMapping[field] = String(index);
       }
-      setRows({ header, body: parsed.body });
+      // Pictures placed inside an .xlsx are matched to the sheet row they sit on.
+      let embedded = new Map();
+      if (/\.xlsx$/i.test(file.name)) {
+        try {
+          const { extractEmbeddedImages } = await import("@/lib/embeddedImages");
+          const found = await extractEmbeddedImages(file, parsed.sheetName);
+          const bySheetRow = new Map();
+          for (const image of found.images) if (!bySheetRow.has(image.row)) bySheetRow.set(image.row, image);
+          (parsed.bodyRowNumbers || []).forEach((sheetRow, bodyIndex) => {
+            if (bySheetRow.has(sheetRow)) embedded.set(bodyIndex, bySheetRow.get(sheetRow));
+          });
+        } catch {
+          embedded = new Map();
+        }
+      }
+      setRows({ header, body: parsed.body, embedded });
       setFileName(file.name);
       setMapping(nextMapping);
     } catch (err) {
@@ -195,7 +220,7 @@ export default function ImportDialog({ open, onOpenChange }) {
   const costMapped = mapping.cost !== undefined && mapping.cost !== "";
 
   const built = rows
-    ? rows.body.map((cells) => {
+    ? rows.body.map((cells, bodyIndex) => {
         const get = (field) => {
           const index = mapping[field];
           return index === undefined || index === "" ? "" : String(cells[Number(index)] ?? "").trim();
@@ -217,6 +242,7 @@ export default function ImportDialog({ open, onOpenChange }) {
           condition: get("condition"),
           description: get("description"),
           visibility: get("visibility"),
+          photo: get("photo"),
         };
         const problems = [];
         if (!row.name) problems.push("missing name");
@@ -225,7 +251,8 @@ export default function ImportDialog({ open, onOpenChange }) {
         if (row.quantity === "" || Number.isNaN(Number(row.quantity)) || Number(row.quantity) < 0) problems.push("invalid quantity");
         if (row.price === "" || Number.isNaN(Number(row.price)) || Number(row.price) < 0) problems.push("invalid price");
         if (row.cost !== "" && (Number.isNaN(Number(row.cost)) || Number(row.cost) < 0)) problems.push("invalid cost");
-        return { row, problems };
+        const embedded = rows.embedded?.get(bodyIndex) || null;
+        return { row, problems, embedded };
       })
     : [];
 
@@ -251,8 +278,51 @@ export default function ImportDialog({ open, onOpenChange }) {
       };
       // Only send cost when the sheet actually has a cost column.
       if (costMapped) out.cost = row.cost === "" ? 0 : Number(row.cost);
+      if (row.photo) out.photo_url = row.photo;
       return out;
     });
+
+  const embeddedCount = rows ? valid.filter((b) => b.embedded).length : 0;
+  // Same picture bytes = same upload, even if Excel stored it twice.
+  const embeddedKey = (image) => {
+    let h = 2166136261;
+    for (let i = 0; i < image.bytes.length; i += 1) h = Math.imul(h ^ image.bytes[i], 16777619) >>> 0;
+    return image.bytes.length + ":" + h.toString(16);
+  };
+
+  // Uploads each unique embedded picture once. Failures never block the import.
+  const uploadEmbedded = async () => {
+    const uploaded = new Map();
+    let failed = 0;
+    let blobMissing = false;
+    const unique = new Map();
+    for (const entry of valid) {
+      if (entry.embedded && !unique.has(embeddedKey(entry.embedded))) unique.set(embeddedKey(entry.embedded), entry.embedded);
+    }
+    let index = 0;
+    for (const [key, image] of unique) {
+      index += 1;
+      if (blobMissing) {
+        failed += 1;
+        continue;
+      }
+      if (image.bytes.length > 4 * 1024 * 1024) {
+        failed += 1;
+        continue;
+      }
+      try {
+        const body = new FormData();
+        body.append("file", new File([image.bytes], "sheet-photo-" + index + "." + image.ext, { type: image.type }));
+        const res = await uploadProductImage({ data: body });
+        if (res?.file_url) uploaded.set(key, res.file_url);
+        else failed += 1;
+      } catch (err) {
+        failed += 1;
+        if (/BLOB_READ_WRITE_TOKEN|not set up/i.test(String(err?.message || ""))) blobMissing = true;
+      }
+    }
+    return { uploaded, failed, blobMissing, unique: unique.size };
+  };
 
   // Smart preview counts: new / updated / unchanged.
   const validKey = rows ? JSON.stringify([mapping, mode, valid.length]) : "";
@@ -265,21 +335,28 @@ export default function ImportDialog({ open, onOpenChange }) {
     const timer = setTimeout(async () => {
       try {
         const payload = payloadOf();
-        const totals = { added: 0, updated: 0, unchanged: 0, matched: 0 };
+        const totals = { added: 0, updated: 0, unchanged: 0, matched: 0, photosToUpdate: 0, photosSkipped: 0 };
+        const seenPhotoKeys = new Set();
+        const photoKeyOf = (r) => [r.name, r.brand, r.color || ""].map((x) => String(x ?? "").trim().toLowerCase()).join("|");
         for (let i = 0; i < payload.length; i += CHUNK) {
           const res = await previewInventoryImport({
             data: {
               rows: payload.slice(i, i + CHUNK).map((r) => ({
                 name: r.name, brand: r.brand, size: r.size, color: r.color, quantity: r.quantity, price: r.price,
                 ...(r.cost !== undefined ? { cost: r.cost } : {}),
+                // A color's photo link is sent once, so colors split across chunks aren't counted twice.
+                ...(r.photo_url && !seenPhotoKeys.has(photoKeyOf(r)) ? { photo_url: r.photo_url } : {}),
               })),
               mode,
             },
           });
+          for (const r of payload.slice(i, i + CHUNK)) if (r.photo_url) seenPhotoKeys.add(photoKeyOf(r));
           totals.added += res.added;
           totals.updated += res.updated;
           totals.unchanged += res.unchanged;
           totals.matched += res.matched;
+          totals.photosToUpdate += res.photosToUpdate || 0;
+          totals.photosSkipped += res.photosSkipped || 0;
         }
         if (live) setPreview(totals);
       } catch {
@@ -298,15 +375,32 @@ export default function ImportDialog({ open, onOpenChange }) {
     setError("");
     try {
       const payload = payloadOf();
-      const totals = { created: 0, productsCreated: 0, variantsCreated: 0, updated: 0 };
+      // Embedded pictures: upload first, then use the uploaded link as that row's photo
+      // (a Photo URL typed in the sheet wins over an embedded picture on the same row).
+      let embeddedInfo = { found: 0, failed: 0, blobMissing: false };
+      if (embeddedCount > 0) {
+        const up = await uploadEmbedded();
+        embeddedInfo = { found: up.unique, failed: up.failed, blobMissing: up.blobMissing };
+        let vi = 0;
+        for (const entry of valid) {
+          if (entry.embedded && !payload[vi].photo_url) {
+            const url = up.uploaded.get(embeddedKey(entry.embedded));
+            if (url) payload[vi].photo_url = url;
+          }
+          vi += 1;
+        }
+      }
+      const totals = { created: 0, productsCreated: 0, variantsCreated: 0, updated: 0, photosUpdated: 0, photosSkipped: 0 };
       for (let i = 0; i < payload.length; i += CHUNK) {
         const res = await importInventory({ data: { rows: payload.slice(i, i + CHUNK), mode } });
         totals.created += res.created;
         totals.productsCreated += res.productsCreated;
         totals.variantsCreated += res.variantsCreated;
         totals.updated += res.updated;
+        totals.photosUpdated += res.photosUpdated || 0;
+        totals.photosSkipped += res.photosSkipped || 0;
       }
-      setResult({ ...totals, skipped: invalid.length, mode });
+      setResult({ ...totals, skipped: invalid.length, mode, embedded: embeddedInfo });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["inventory"] }),
         markStale(queryClient, ["dashboard", "restock-needs"]),
@@ -345,6 +439,22 @@ export default function ImportDialog({ open, onOpenChange }) {
               </p>
             )}
             {result.skipped > 0 && <p className="mt-1 text-sm text-muted-foreground">{result.skipped} rows were skipped because of errors.</p>}
+            {result.photosUpdated > 0 && (
+              <p className="mt-1 text-sm text-muted-foreground" data-testid="photos-updated">
+                {result.photosUpdated} photo{result.photosUpdated === 1 ? "" : "s"} added or updated.
+              </p>
+            )}
+            {result.photosSkipped > 0 && (
+              <p className="mt-1 text-sm text-amber-700">{result.photosSkipped} photo link{result.photosSkipped === 1 ? " was" : "s were"} ignored (only https:// or http:// links work).</p>
+            )}
+            {result.embedded?.failed > 0 && (
+              <p className="mt-2 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-800" data-testid="embedded-failed">
+                Stock imported! {result.embedded.failed} embedded photo{result.embedded.failed === 1 ? "" : "s"} couldn't be uploaded yet
+                {result.embedded.blobMissing
+                  ? " — connect a Public Vercel Blob store (BLOB_READ_WRITE_TOKEN) and re-upload to attach them."
+                  : " (each picture must be a JPG, PNG, WEBP or GIF under 4 MB)."}
+              </p>
+            )}
             <button type="button" onClick={() => onOpenChange(false)} className="mt-6 h-11 w-full rounded-full bg-primary text-sm font-semibold text-primary-foreground">
               Done
             </button>
@@ -358,7 +468,7 @@ export default function ImportDialog({ open, onOpenChange }) {
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-bold">Fill out from existing inventory</p>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Download a sheet already filled in with everything you have. Change quantities, add new rows, then upload it back below.
+                      Download a sheet already filled in with everything you have. Change quantities, add new rows, then upload it back below. To add pictures, paste image links in the Photo URL column or put pictures on the item's row.
                       {!profile?.canViewFinancials ? " Cost isn't included." : ""}
                     </p>
                     <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -492,6 +602,13 @@ export default function ImportDialog({ open, onOpenChange }) {
                   {preview && (
                     <p className="rounded-xl bg-muted/50 px-3 py-2 text-xs font-semibold" data-testid="import-preview">
                       {preview.added} new · {preview.updated} updated · {preview.unchanged} unchanged
+                      {preview.photosToUpdate > 0 ? " · " + preview.photosToUpdate + " photo" + (preview.photosToUpdate === 1 ? "" : "s") + " to add/update" : ""}
+                      {embeddedCount > 0 ? " · " + embeddedCount + " embedded photo" + (embeddedCount === 1 ? "" : "s") + " found" : ""}
+                    </p>
+                  )}
+                  {preview && preview.photosSkipped > 0 && (
+                    <p className="mt-1 text-xs text-amber-700" data-testid="photo-skipped">
+                      {preview.photosSkipped} photo link{preview.photosSkipped === 1 ? "" : "s"} will be ignored because {preview.photosSkipped === 1 ? "it isn't" : "they aren't"} a web link (must start with https://).
                     </p>
                   )}
                   {!profile?.canViewFinancials && costMapped && (

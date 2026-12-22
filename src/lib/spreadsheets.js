@@ -117,14 +117,20 @@ export async function readSpreadsheetFile(file) {
     const grid = (sheet.data || []).map((row) => (row || []).map(cellText));
     const headerIndex = grid.findIndex((row, i) => i < 15 && looksLikeHeader(row));
     if (headerIndex < 0) continue;
-    const body = grid.slice(headerIndex + 1).filter((row) => row.some((cell) => String(cell).trim() !== ""));
-    return { header: grid[headerIndex].map((h) => String(h).trim()), body, sheetName: sheet.sheet };
+    const body = [];
+    const bodyRowNumbers = [];
+    grid.slice(headerIndex + 1).forEach((row, i) => {
+      if (!row.some((cell) => String(cell).trim() !== "")) return;
+      body.push(row);
+      bodyRowNumbers.push(headerIndex + 1 + i); // 0-based row in the sheet
+    });
+    return { header: grid[headerIndex].map((h) => String(h).trim()), body, bodyRowNumbers, sheetName: sheet.sheet };
   }
   // Fall back to the first non-empty sheet, first row as header.
   const first = ordered.find((s) => (s.data || []).length > 0);
   if (!first) throw new Error("That file doesn't have any data rows.");
   const grid = first.data.map((row) => (row || []).map(cellText));
-  return { header: grid[0].map((h) => String(h).trim()), body: grid.slice(1), sheetName: first.sheet };
+  return { header: grid[0].map((h) => String(h).trim()), body: grid.slice(1), bodyRowNumbers: grid.slice(1).map((_, i) => i + 1), sheetName: first.sheet };
 }
 
 const HEADER_WORDS = ["name", "product", "product name", "style", "item", "title", "brand", "size", "quantity", "qty"];

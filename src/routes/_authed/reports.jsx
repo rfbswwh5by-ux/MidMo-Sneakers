@@ -94,7 +94,7 @@ function ReportsPage() {
 
       <SettleUpCard />
 
-      <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1">
+      <div className="flex flex-wrap gap-1.5 pb-1">
         {presets.map((item) => (
           <button
             key={item.value}

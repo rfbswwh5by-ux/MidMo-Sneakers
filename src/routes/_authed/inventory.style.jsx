@@ -178,7 +178,7 @@ function StylePage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-4 gap-2">
+      <div className="grid grid-cols-2 gap-2 min-[380px]:grid-cols-4">
         <Stat label="Colors" value={group.colors.length} />
         <Stat label="Sizes" value={sizeCount} />
         <Stat label="Available" value={group.available} tone={group.available <= 0 ? "text-red-600" : ""} />

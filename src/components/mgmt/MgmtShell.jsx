@@ -189,7 +189,7 @@ export default function MgmtShell({ children }) {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl px-4 pb-safe-nav pt-5 sm:px-6 lg:pb-12 lg:pt-8">{children}</main>
+        <main className="mx-auto w-full max-w-6xl px-3.5 pb-safe-nav pt-4 sm:px-6 sm:pt-5 lg:pb-12 lg:pt-8">{children}</main>
       </div>
 
       {/* Floating quick-action button (phones and tablets) */}
@@ -197,7 +197,7 @@ export default function MgmtShell({ children }) {
         type="button"
         onClick={() => setQuickOpen(true)}
         aria-label="Quick actions"
-        className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-4 z-30 grid h-14 w-14 place-items-center rounded-full bg-primary text-primary-foreground shadow-lg shadow-primary/30 transition active:scale-95 lg:hidden"
+        className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] right-3.5 z-30 grid h-12 w-12 sm:right-4 sm:h-14 sm:w-14 place-items-center rounded-full bg-primary text-primary-foreground shadow-lg shadow-primary/30 transition active:scale-95 lg:hidden"
       >
         <span className="text-3xl font-light leading-none">+</span>
       </button>

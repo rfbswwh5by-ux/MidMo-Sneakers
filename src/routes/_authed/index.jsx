@@ -65,8 +65,8 @@ function OverviewPage() {
 
   return (
     <>
-      <div className="mb-6">
-        <h1 className="text-[26px] font-extrabold tracking-tight">
+      <div className="mb-4 sm:mb-6">
+        <h1 className="text-2xl font-extrabold tracking-tight sm:text-[26px]">
           {greeting}{firstName ? `, ${firstName}` : ""}
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
@@ -106,13 +106,13 @@ function OverviewPage() {
         </Link>
       )}
 
-      <div className="mb-4 grid grid-cols-3 gap-2.5 sm:grid-cols-3">
+      <div className="mb-4 grid grid-cols-3 gap-2 sm:gap-2.5">
         {QUICK.map((action) => (
           <Link
             key={action.label}
             to={action.to}
             search={action.search}
-            className="flex flex-col items-center gap-1.5 rounded-2xl border border-border bg-white px-2 py-3 text-center text-xs font-semibold transition hover:border-primary/40 hover:bg-primary/5 sm:flex-row sm:gap-2.5 sm:px-3.5 sm:text-left sm:text-sm"
+            className="flex min-w-0 flex-col items-center justify-start gap-1.5 rounded-2xl border border-border bg-white px-1.5 py-3 text-center text-[11px] font-semibold transition hover:border-primary/40 hover:bg-primary/5 min-[375px]:px-2 min-[375px]:text-xs sm:flex-row sm:items-center sm:gap-2.5 sm:px-3.5 sm:text-left sm:text-sm"
           >
             <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
               <action.icon className="h-4 w-4" />
@@ -122,7 +122,7 @@ function OverviewPage() {
         ))}
       </div>
 
-      <div className="mt-1 grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="mt-1 grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
         <StatCard
           label="In stock"
           value={data.unitsOnHand}
@@ -156,7 +156,12 @@ function OverviewPage() {
             <Link to="/sales" className="text-xs font-semibold text-primary hover:underline">View all</Link>
           </div>
           {data.recentSales.length === 0 ? (
-            <p className="px-4 py-8 text-center text-sm text-muted-foreground">No sales recorded yet.</p>
+            <div className="px-4 py-7 text-center">
+              <p className="text-sm text-muted-foreground">No sales recorded yet.</p>
+              <Link to="/sales" search={{ new: "1" }} className="mt-3 inline-flex h-9 items-center rounded-full bg-primary px-4 text-xs font-semibold text-primary-foreground">
+                Record a sale
+              </Link>
+            </div>
           ) : (
             <ul className="divide-y divide-border">
               {data.recentSales.map((sale) => (

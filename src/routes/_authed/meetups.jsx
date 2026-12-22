@@ -213,14 +213,14 @@ export default function MeetupsPage() {
       </div>
 
       {view === "list" && (
-        <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1">
+        <div className="flex flex-wrap gap-1.5 pb-1">
           {FILTERS.map((item) => (
           <button
             key={item.value}
             type="button"
             onClick={() => setFilter(item.value)}
             className={cn(
-              "shrink-0 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition",
+              "shrink-0 rounded-full border px-3 py-1.5 text-xs font-semibold transition",
               filter === item.value ? "border-primary bg-primary text-primary-foreground" : "border-border bg-white text-foreground",
             )}
           >
