@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, Minus, Plus } from "lucide-react";
+import { toast } from "sonner";
 import { quickRestock } from "@/lib/server-fns";
 import { friendlyError, markStale, patchVariants, queueWrite, withRetry } from "@/lib/sync";
 
@@ -58,6 +59,7 @@ export default function StockStepper({ variant }) {
       // instead of reloading the whole inventory.
       patchVariants(queryClient, { [variant.id]: { quantity: Number(res.quantity) || 0 } });
       markStale(queryClient, ["dashboard", "restock-needs"]);
+      if (delta !== 0) showUndo(delta);
     } catch (err) {
       pending.current = 0;
       shownRef.current = Number(variant.quantity) || 0;
@@ -68,6 +70,23 @@ export default function StockStepper({ variant }) {
       setBusy(false);
       if (pending.current) schedule();
     }
+  };
+
+  // 5-second Undo: puts the size back by the opposite amount.
+  const showUndo = (delta) => {
+    const label = "Size " + variant.size + ": " + (delta > 0 ? "+" : "") + delta + " (now " + shownRef.current + ")";
+    toast(label, {
+      duration: 5000,
+      action: {
+        label: "Undo",
+        onClick: () => {
+          pending.current -= delta;
+          shownRef.current = Math.max(0, shownRef.current - delta);
+          setShown(shownRef.current);
+          schedule();
+        },
+      },
+    });
   };
 
   const bump = (amount) => {

@@ -974,7 +974,10 @@ export const receiveDelivery = createServerFn({ method: "POST" })
     await client.entities.ProductVariant.bulkUpdate(updates);
     await client.entities.Restock.bulkCreate(restocks);
 
-    const costChanges = (data.costs ?? []).filter((entry) => productById.has(entry.product_id));
+    // Cost is financial: cost changes sent by someone without financial access are ignored.
+    const costChanges = staffProfile(context.user).canViewFinancials
+      ? (data.costs ?? []).filter((entry) => productById.has(entry.product_id))
+      : [];
     if (costChanges.length > 0) {
       await client.entities.Product.bulkUpdate(
         costChanges.map((entry) => ({ id: entry.product_id, cost: entry.cost })),
@@ -1026,12 +1029,18 @@ export const importInventory = createServerFn({ method: "POST" })
           }),
         )
         .min(1)
-        .max(500),
+        .max(20000),
+      // "set" = make stock match the sheet (default, same as before).
+      // "add" = add the sheet quantities on top (receiving a new shipment).
+      mode: z.enum(["set", "add"]).optional(),
     }),
   )
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
+    const profile = staffProfile(context.user);
+    const canCost = Boolean(profile.canViewFinancials);
+    const addMode = data.mode === "add";
 
     // Each CSV row is one size. Sizes of the same name + brand + color share
     // one colorway, including colorways that earlier files already created.
@@ -1060,6 +1069,7 @@ export const importInventory = createServerFn({ method: "POST" })
     for (const row of data.rows) {
       const key = colorwayKey(row.name, row.brand, row.color);
       let product = productByKey.get(key);
+      const existingProduct = Boolean(product);
       if (!product) {
         product = await client.entities.Product.create({
           name: row.name,
@@ -1070,7 +1080,7 @@ export const importInventory = createServerFn({ method: "POST" })
           condition: row.condition || "",
           description: row.description || "",
           sku: row.sku || "",
-          cost: row.cost ?? 0,
+          cost: canCost ? row.cost ?? 0 : 0,
           price: row.price,
           visibility: row.visibility === "hidden" ? "hidden" : "public",
           images: [],
@@ -1085,9 +1095,10 @@ export const importInventory = createServerFn({ method: "POST" })
       const sizeKey = norm(row.size);
       const existing = sizes.get(sizeKey);
       if (existing) {
-        const patch = { quantity: row.quantity };
+        const before = Number(existing.quantity) || 0;
+        const patch = { quantity: addMode ? before + row.quantity : row.quantity };
         if (row.sku) patch.sku = row.sku;
-        if (row.quantity > 0) patch.ignore_low_stock = false;
+        if (patch.quantity > 0) patch.ignore_low_stock = false;
         const saved = await client.entities.ProductVariant.update(existing.id, patch);
         sizes.set(sizeKey, saved);
         updated += 1;
@@ -1104,6 +1115,19 @@ export const importInventory = createServerFn({ method: "POST" })
         variantsCreated += 1;
       }
       touched.add(product.id);
+
+      // "Match the sheet": price (and cost, for people who can see it) follow the sheet.
+      if (!addMode && existingProduct) {
+        const patch = {};
+        if (Number(product.price) !== Number(row.price)) patch.price = Number(row.price);
+        if (canCost && row.cost !== undefined && Number(product.cost || 0) !== Number(row.cost)) patch.cost = Number(row.cost);
+        if (row.description && String(product.description || "") !== row.description) patch.description = row.description;
+        if (Object.keys(patch).length) {
+          const saved = await client.entities.Product.update(product.id, patch);
+          productByKey.set(key, saved);
+          product = saved;
+        }
+      }
     }
 
     const holds = await loadHolds(client);
@@ -1402,6 +1426,7 @@ export const getBuyerHistory = createServerFn({ method: "GET" })
       .sort();
 
     return {
+      checked: true,
       meetups: meetupRows.length,
       orders: new Set(saleRows.map((sale) => sale.order_id || sale.id)).size,
       spent: saleRows.reduce(
@@ -1410,6 +1435,12 @@ export const getBuyerHistory = createServerFn({ method: "GET" })
       ),
       usualSize: [...sizeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "",
       last: dates[dates.length - 1] ?? "",
+      usualPayment:
+        [...[...saleRows, ...meetupRows].reduce((map, row) => {
+          const key = String(row.payment_method || "").trim();
+          if (key) map.set(key, (map.get(key) || 0) + 1);
+          return map;
+        }, new Map()).entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "",
       noShows: meetupRows.filter((meetup) => meetup.status === "No-show").length,
       canceled: meetupRows.filter((meetup) => meetup.status === "Canceled").length,
     };
@@ -1557,19 +1588,31 @@ export const getBusinessSettings = createServerFn({ method: "GET" })
     return {
       id: settings?.id ?? null,
       low_stock_threshold: Number(settings?.low_stock_threshold ?? 1),
+      shop_name: String(settings?.shop_name ?? "").trim(),
+      shop_tagline: String(settings?.shop_tagline ?? "").trim(),
     };
   });
 
 export const saveBusinessSettings = createServerFn({ method: "POST" })
   .middleware([requireAccess])
-  .validator(z.object({ low_stock_threshold: z.coerce.number().int().min(0).max(1000) }))
+  .validator(
+    z.object({
+      low_stock_threshold: z.coerce.number().int().min(0).max(1000),
+      shop_name: z.string().max(60).optional(),
+      shop_tagline: z.string().max(80).optional(),
+    }),
+  )
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
     const settings = await getSettings(client);
+    const patch = { low_stock_threshold: data.low_stock_threshold };
+    const ownerNow = staffProfile(context.user).isOwner;
+    if (ownerNow && data.shop_name !== undefined) patch.shop_name = data.shop_name.trim();
+    if (ownerNow && data.shop_tagline !== undefined) patch.shop_tagline = data.shop_tagline.trim();
     const saved = settings
-      ? await client.entities.Settings.update(settings.id, { low_stock_threshold: data.low_stock_threshold })
-      : await client.entities.Settings.create({ low_stock_threshold: data.low_stock_threshold });
+      ? await client.entities.Settings.update(settings.id, patch)
+      : await client.entities.Settings.create(patch);
     await logActivity(
       client,
       context.user,
@@ -1578,7 +1621,12 @@ export const saveBusinessSettings = createServerFn({ method: "POST" })
       saved.id,
       `Low stock threshold: ${data.low_stock_threshold}`,
     );
-    return { id: saved.id, low_stock_threshold: Number(saved.low_stock_threshold) };
+    return {
+      id: saved.id,
+      low_stock_threshold: Number(saved.low_stock_threshold),
+      shop_name: String(saved.shop_name ?? "").trim(),
+      shop_tagline: String(saved.shop_tagline ?? "").trim(),
+    };
   });
 
 export const quickRestock = createServerFn({ method: "POST" })
@@ -2125,4 +2173,274 @@ export const duplicateColorway = createServerFn({ method: "POST" })
         (data.copy_quantities ? " with quantities" : " at 0"),
     );
     return { id: product.id, color: data.color, sizes: sizes.length };
+  });
+
+// ---------------------------------------------------------------------------
+// Spreadsheet export of the current inventory (Import dialog + Settings backup).
+// One row per size. Cost is only included for people with financial access.
+// ---------------------------------------------------------------------------
+export const exportInventorySheet = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    requireTeam(context.user);
+    const profile = staffProfile(context.user);
+    const withCost = Boolean(profile.canViewFinancials);
+    const client = svc;
+    const [products, variants, settings] = await Promise.all([
+      client.entities.Product.list({ limit: 5000 }),
+      client.entities.ProductVariant.list({ limit: 20000 }),
+      getSettings(client),
+    ]);
+    const byProduct = new Map();
+    for (const v of arr(variants)) {
+      if (!byProduct.has(v.product_id)) byProduct.set(v.product_id, []);
+      byProduct.get(v.product_id).push(v);
+    }
+    const rows = [];
+    for (const p of arr(products)) {
+      const list = byProduct.get(p.id) ?? [];
+      const base = {
+        style: p.name || "",
+        brand: p.brand || "",
+        category: p.category || "",
+        color: p.color || "",
+        price: Number(p.price) || 0,
+        notes: p.description || "",
+      };
+      if (withCost) base.cost = Number(p.cost) || 0;
+      if (list.length === 0) {
+        rows.push({ ...base, size: "", quantity: 0, sku: p.sku || "" });
+        continue;
+      }
+      for (const v of list) {
+        rows.push({
+          ...base,
+          color: v.color || p.color || "",
+          size: String(v.size ?? ""),
+          quantity: Number(v.quantity) || 0,
+          sku: v.sku || p.sku || "",
+        });
+      }
+    }
+    const text = (x) => String(x ?? "");
+    rows.sort(
+      (a, b) =>
+        text(a.brand).localeCompare(text(b.brand), "en", { sensitivity: "base", numeric: true }) ||
+        text(a.style).localeCompare(text(b.style), "en", { sensitivity: "base", numeric: true }) ||
+        text(a.color).localeCompare(text(b.color), "en", { sensitivity: "base", numeric: true }) ||
+        text(a.size).localeCompare(text(b.size), "en", { sensitivity: "base", numeric: true }),
+    );
+    return {
+      rows,
+      withCost,
+      shop_name: String(settings?.shop_name ?? "").trim() || "MidMo Sneakers",
+    };
+  });
+
+// Owner-only sales backup (CSV built in the browser).
+export const exportSalesBackup = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can download backups.");
+    const sales = arr(await svc.entities.Sale.list({ sort: "-sale_date", limit: 20000 }));
+    return sales.map((s) => ({
+      sale_date: s.sale_date || "",
+      order_id: s.order_id || "",
+      customer_name: s.customer_name || "",
+      product_name: s.product_name || "",
+      brand: s.brand || "",
+      color: s.color || "",
+      size: s.size || "",
+      quantity: Number(s.quantity) || 0,
+      sale_price: Number(s.sale_price) || 0,
+      cost_at_sale: Number(s.cost_at_sale) || 0,
+      gross_profit: Number(s.gross_profit) || 0,
+      payment_method: s.payment_method || "",
+      status: s.status || "",
+      notes: s.notes || "",
+    }));
+  });
+
+// Before importing: how many rows are new, would change, or already match.
+export const previewInventoryImport = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      rows: z
+        .array(
+          z.object({
+            name: z.string().min(1),
+            brand: z.string().min(1),
+            size: z.string().min(1),
+            color: z.string().optional(),
+            quantity: z.coerce.number().min(0),
+            price: z.coerce.number().min(0),
+            cost: z.coerce.number().min(0).optional(),
+          }),
+        )
+        .min(1)
+        .max(20000),
+      mode: z.enum(["set", "add"]).optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const canCost = Boolean(staffProfile(context.user).canViewFinancials);
+    const addMode = data.mode === "add";
+    const client = svc;
+    const [products, variants] = await Promise.all([
+      client.entities.Product.list({ sort: "created_date", limit: 5000 }),
+      client.entities.ProductVariant.list({ sort: "created_date", limit: 20000 }),
+    ]);
+    const productByKey = new Map();
+    for (const product of [...arr(products)].sort(byOldest)) {
+      const key = colorwayKey(product.name, product.brand, product.color);
+      if (!productByKey.has(key)) productByKey.set(key, product);
+    }
+    const sizesByProduct = new Map();
+    for (const variant of [...arr(variants)].sort(byOldest)) {
+      if (!sizesByProduct.has(variant.product_id)) sizesByProduct.set(variant.product_id, new Map());
+      const sizes = sizesByProduct.get(variant.product_id);
+      if (!sizes.has(norm(variant.size))) sizes.set(norm(variant.size), variant);
+    }
+    let added = 0;
+    let updated = 0;
+    let unchanged = 0;
+    let matched = 0;
+    for (const row of data.rows) {
+      const product = productByKey.get(colorwayKey(row.name, row.brand, row.color));
+      const existing = product ? sizesByProduct.get(product.id)?.get(norm(row.size)) : undefined;
+      if (!existing) {
+        added += 1;
+        continue;
+      }
+      matched += 1;
+      if (addMode) {
+        if (row.quantity > 0) updated += 1;
+        else unchanged += 1;
+        continue;
+      }
+      const qtyChanged = (Number(existing.quantity) || 0) !== row.quantity;
+      const priceChanged = (Number(product.price) || 0) !== row.price;
+      const costChanged = canCost && row.cost !== undefined && (Number(product.cost) || 0) !== row.cost;
+      if (qtyChanged || priceChanged || costChanged) updated += 1;
+      else unchanged += 1;
+    }
+    return { added, updated, unchanged, matched, total: data.rows.length };
+  });
+
+// Universal search across styles/colors/sizes, buyers, meetups and sales.
+export const globalSearch = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .validator(z.object({ q: z.string().max(80) }))
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const q = data.q.trim().toLowerCase();
+    if (q.length < 1) return { styles: [], buyers: [], meetups: [], sales: [] };
+    const words = q.split(/\s+/).filter(Boolean);
+    const client = svc;
+    const [products, variants, meetups, sales] = await Promise.all([
+      client.entities.Product.list({ limit: 5000 }),
+      client.entities.ProductVariant.list({ limit: 20000 }),
+      client.entities.Meetup.list({ sort: "-date", limit: 1000 }),
+      client.entities.Sale.list({ sort: "-sale_date", limit: 2000 }),
+    ]);
+    const sizesByProduct = new Map();
+    for (const v of arr(variants)) {
+      if (!sizesByProduct.has(v.product_id)) sizesByProduct.set(v.product_id, []);
+      sizesByProduct.get(v.product_id).push(String(v.size ?? ""));
+    }
+    const styles = new Map();
+    for (const p of arr(products)) {
+      const sizes = sizesByProduct.get(p.id) ?? [];
+      const hay = [p.name, p.brand, p.category, p.model, p.color, p.sku, ...sizes.map((s) => "size " + s), ...sizes]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!words.every((w) => hay.includes(w))) continue;
+      const key = styleKeyOf(p);
+      if (!styles.has(key)) {
+        styles.set(key, { id: p.id, name: p.name || "", brand: p.brand || "", category: p.category || "", colors: 0 });
+      }
+      styles.get(key).colors += 1;
+    }
+
+    const buyerMap = new Map();
+    const addBuyer = (name) => {
+      const clean = String(name || "").trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!words.every((w) => key.includes(w))) return;
+      buyerMap.set(key, clean);
+    };
+    for (const m of arr(meetups)) addBuyer(m.customer_name);
+    for (const s of arr(sales)) addBuyer(s.customer_name);
+
+    const meetupHits = arr(meetups)
+      .filter((m) => {
+        const hay = [m.customer_name, m.date, m.location, m.status, ...(m.items ?? []).map((i) => i.product_name)]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return words.every((w) => hay.includes(w));
+      })
+      .slice(0, 6)
+      .map((m) => ({
+        id: m.id,
+        customer_name: m.customer_name || "",
+        date: m.date || "",
+        time: m.time || "",
+        status: m.status || "",
+        items: (m.items ?? []).length,
+      }));
+
+    const salesSeen = new Set();
+    const saleHits = [];
+    for (const s of arr(sales)) {
+      const orderKey = s.order_id || s.id;
+      if (salesSeen.has(orderKey)) continue;
+      const hay = [s.customer_name, s.product_name, s.brand, s.color, s.size, s.sale_date, s.payment_method]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!words.every((w) => hay.includes(w))) continue;
+      salesSeen.add(orderKey);
+      saleHits.push({
+        id: s.id,
+        order_id: s.order_id || "",
+        customer_name: s.customer_name || "",
+        product_name: s.product_name || "",
+        size: s.size || "",
+        sale_date: s.sale_date || "",
+        status: s.status || "",
+      });
+      if (saleHits.length >= 6) break;
+    }
+
+    return {
+      styles: [...styles.values()].slice(0, 8),
+      buyers: [...buyerMap.values()].slice(0, 5),
+      meetups: meetupHits,
+      sales: saleHits,
+    };
+  });
+
+// Getting Started checklist signals (no financial data).
+export const getSetupStatus = createServerFn({ method: "GET" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const [settings, products, people] = await Promise.all([
+      getSettings(client),
+      client.entities.Product.list({ limit: 1 }),
+      client.entities.AccessPerson.list({ limit: 200 }),
+    ]);
+    const helpers = arr(people).filter((p) => p.active !== false && (p.staff_role ?? "partner") !== "owner");
+    return {
+      alertSet: Boolean(settings),
+      hasInventory: arr(products).length > 0,
+      helperAdded: helpers.length > 0,
+    };
   });

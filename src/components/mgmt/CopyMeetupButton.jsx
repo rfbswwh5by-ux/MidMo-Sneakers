@@ -4,17 +4,21 @@ import { Check, Copy } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { meetupText } from "@/lib/meetupText";
 import { cn } from "@/lib/utils";
+import { useQuery } from "@tanstack/react-query";
+import { getBusinessSettings } from "@/lib/server-fns";
+import { shopNameOf } from "@/lib/spreadsheets";
 
 // One tap copies a ready-to-paste meetup confirmation for the buyer.
 export default function CopyMeetupButton({ meetup, className, full = false }) {
   const [copied, setCopied] = useState(false);
+  const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: () => getBusinessSettings() });
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
 
   const copy = async (e) => {
     e?.preventDefault();
     e?.stopPropagation();
-    const ok = await copyText(meetupText(meetup));
+    const ok = await copyText(meetupText(meetup, shopNameOf(settings)));
     if (!ok) {
       toast.error("Couldn't copy. Try again.");
       return;

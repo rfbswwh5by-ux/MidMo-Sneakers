@@ -3,9 +3,10 @@ import { formatDayLabel, formatTime, money } from "@/lib/format";
 // A buyer-friendly confirmation to paste into iMessage / Snap / IG DMs.
 // Only what the buyer needs: when, where, what, and how much. Never cost,
 // profit, phone numbers or internal notes.
-export function meetupText(meetup) {
+export function meetupText(meetup, shopName = "") {
   if (!meetup) return "";
   const lines = [];
+  if (shopName) lines.push(shopName);
   let when = meetup.date ? formatDayLabel(meetup.date) : "";
   if (meetup.time) when += (when ? " at " : "") + formatTime(meetup.time);
   if (meetup.location) when += (when ? " · " : "") + meetup.location;

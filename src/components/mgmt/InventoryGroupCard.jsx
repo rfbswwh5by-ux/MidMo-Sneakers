@@ -197,7 +197,7 @@ export default function InventoryGroupCard({
                       onClick={() => onToggleColorway?.(colorIds)}
                       className="flex w-full cursor-pointer items-center gap-3 px-4 py-2.5 text-left"
                     >
-                      <SelectBox checked={colorChecked} label={"Select colorway " + color.label} onChange={() => onToggleColorway?.(colorIds)} />
+                      <SelectBox checked={colorChecked} label={"Select color " + color.label} onChange={() => onToggleColorway?.(colorIds)} />
                       <span className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span className="truncate text-sm font-medium">{color.label}</span>
                         {needsPrice(color.product) && <NeedsPriceBadge />}
@@ -252,7 +252,7 @@ export default function InventoryGroupCard({
                             params={{ productId: color.product.id }}
                             className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary"
                           >
-                            Open colorway <ChevronRight className="h-3 w-3" />
+                            Open color <ChevronRight className="h-3 w-3" />
                           </Link>
                           <Link
                             to="/inventory/$productId"
@@ -277,7 +277,7 @@ export default function InventoryGroupCard({
                 search={{ from: seedProduct.id }}
                 className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary"
               >
-                <Plus className="h-3 w-3" /> Add colorway
+                <Plus className="h-3 w-3" /> Add color
               </Link>
             </div>
           )}

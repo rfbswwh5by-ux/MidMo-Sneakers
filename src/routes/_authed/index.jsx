@@ -1,6 +1,8 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { CalendarClock, CircleAlert, Package, PackagePlus, ReceiptText, TrendingUp, Upload, Wallet } from "lucide-react";
+import { CalendarClock, CalendarPlus, CircleAlert, Package, PackagePlus, ReceiptText, TrendingUp, Wallet } from "lucide-react";
+import GettingStarted from "@/components/mgmt/GettingStarted";
+import HomeScreenHelp from "@/components/mgmt/HomeScreenHelp";
 import StatCard from "@/components/mgmt/StatCard";
 import { formatDate, formatTime, money } from "@/lib/format";
 import { useAccess } from "@/lib/access";
@@ -13,9 +15,9 @@ export const Route = createFileRoute("/_authed/")({
 });
 
 const QUICK = [
-  { label: "Add product", icon: PackagePlus, to: "/inventory/new" },
+  { label: "New meetup", icon: CalendarPlus, to: "/meetups", search: { new: "1" } },
   { label: "Record sale", icon: ReceiptText, to: "/sales", search: { new: "1" } },
-  { label: "Import inventory", icon: Upload, to: "/inventory", search: { import: "1" } },
+  { label: "Receive delivery", icon: PackagePlus, to: "/restock" },
 ];
 
 function OverviewPage() {
@@ -74,11 +76,57 @@ function OverviewPage() {
         </p>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <GettingStarted isOwner={Boolean(profile.isOwner)} />
+      <div className="hidden">
+        <HomeScreenHelp compact />
+      </div>
+
+      {data.todayMeetups?.count > 0 && (
+        <Link
+          to="/prep"
+          className="mb-3 flex items-center gap-3 rounded-2xl border border-primary/25 bg-primary/5 px-4 py-3.5"
+        >
+          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
+            <CalendarClock className="h-4 w-4" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-bold">
+              {data.todayMeetups.count} left today
+              {data.todayMeetups.units > 0
+                ? ` · ${data.todayMeetups.units} item${data.todayMeetups.units === 1 ? "" : "s"} to grab`
+                : ""}
+            </span>
+            <span className="block truncate text-xs text-muted-foreground">
+              {data.todayMeetups.next
+                ? `Next: ${data.todayMeetups.next.customer_name}${data.todayMeetups.next.time ? ` at ${formatTime(data.todayMeetups.next.time)}` : ""}`
+                : "No times set for today"}
+            </span>
+          </span>
+          <span className="shrink-0 text-xs font-semibold text-primary">Open prep</span>
+        </Link>
+      )}
+
+      <div className="mb-4 grid grid-cols-3 gap-2.5 sm:grid-cols-3">
+        {QUICK.map((action) => (
+          <Link
+            key={action.label}
+            to={action.to}
+            search={action.search}
+            className="flex flex-col items-center gap-1.5 rounded-2xl border border-border bg-white px-2 py-3 text-center text-xs font-semibold transition hover:border-primary/40 hover:bg-primary/5 sm:flex-row sm:gap-2.5 sm:px-3.5 sm:text-left sm:text-sm"
+          >
+            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
+              <action.icon className="h-4 w-4" />
+            </span>
+            <span className="leading-tight">{action.label}</span>
+          </Link>
+        ))}
+      </div>
+
+      <div className="mt-1 grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatCard
-          label="Units on hand"
+          label="In stock"
           value={data.unitsOnHand}
-          hint={`${data.styleCount} styles · ${data.productCount} colorways`}
+          hint={`${data.styleCount} styles · ${data.productCount} colors`}
           icon={Package}
           tone="primary"
         />
@@ -100,47 +148,6 @@ function OverviewPage() {
           </>
         )}
       </div>
-
-      <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-        {QUICK.map((action) => (
-          <Link
-            key={action.label}
-            to={action.to}
-            search={action.search}
-            className="flex items-center gap-2.5 rounded-2xl border border-border bg-white px-3.5 py-3 text-sm font-semibold transition hover:border-primary/40 hover:bg-primary/5"
-          >
-            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
-              <action.icon className="h-4 w-4" />
-            </span>
-            <span className="leading-tight">{action.label}</span>
-          </Link>
-        ))}
-      </div>
-
-      {data.todayMeetups?.count > 0 && (
-        <Link
-          to="/prep"
-          className="mt-4 flex items-center gap-3 rounded-2xl border border-primary/25 bg-primary/5 px-4 py-3.5"
-        >
-          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
-            <CalendarClock className="h-4 w-4" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm font-bold">
-              {data.todayMeetups.count} left today
-              {data.todayMeetups.units > 0
-                ? ` · ${data.todayMeetups.units} item${data.todayMeetups.units === 1 ? "" : "s"} to grab`
-                : ""}
-            </span>
-            <span className="block truncate text-xs text-muted-foreground">
-              {data.todayMeetups.next
-                ? `Next: ${data.todayMeetups.next.customer_name}${data.todayMeetups.next.time ? ` at ${formatTime(data.todayMeetups.next.time)}` : ""}`
-                : "No times set for today"}
-            </span>
-          </span>
-          <span className="shrink-0 text-xs font-semibold text-primary">Open prep</span>
-        </Link>
-      )}
 
       <div className="mt-6 grid gap-4 lg:grid-cols-2">
         <section className="rounded-2xl border border-border bg-white">

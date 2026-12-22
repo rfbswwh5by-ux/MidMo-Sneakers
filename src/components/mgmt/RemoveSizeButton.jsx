@@ -63,7 +63,7 @@ export default function RemoveSizeButton({ variantId, productId, productName, si
 
     deleteProduct({ data: { id: productId } }).catch((err) => {
       queryClient.setQueryData(["inventory"], snapshot);
-      setError(friendlyError(err, "Could not remove that colorway."));
+      setError(friendlyError(err, "Could not remove that color."));
     });
   };
 
@@ -94,9 +94,9 @@ export default function RemoveSizeButton({ variantId, productId, productName, si
         onOpenChange={(open) => {
           if (!open) answerColorway(false);
         }}
-        title="Remove the empty colorway too?"
+        title="Remove the empty color too?"
         description={`That was the last size on ${productName}. Keep it if you might restock it, or remove it to clear it out of Inventory.`}
-        confirmLabel="Remove colorway"
+        confirmLabel="Remove color"
         tone="danger"
         onConfirm={() => answerColorway(true)}
       />

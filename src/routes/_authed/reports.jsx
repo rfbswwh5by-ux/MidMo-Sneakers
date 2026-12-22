@@ -78,8 +78,8 @@ function ReportsPage() {
         <PageHeader title="Reports" />
         <EmptyState
           icon={BarChart3}
-          title="Financial reports are restricted."
-          description="The owner controls who can see revenue and profit. Ask them to enable financial access for your account."
+          title="Owner only"
+          description="Reports show money details, so only the owner can open them. Everything else in the app works for you as usual."
         />
       </>
     );

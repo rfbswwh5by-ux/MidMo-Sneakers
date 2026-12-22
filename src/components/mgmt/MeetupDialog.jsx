@@ -159,7 +159,7 @@ export default function MeetupDialog({ open, onOpenChange, meetup, defaultDate, 
             </label>
           </div>
 
-          <BuyerHistoryCard history={history} canViewFinancials={profile.canViewFinancials} />
+          <BuyerHistoryCard history={history} canViewFinancials={profile.canViewFinancials} name={form.customer_name.trim()} />
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className={`block ${DATE_FIELD}`}>

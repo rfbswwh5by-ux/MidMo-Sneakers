@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ChevronDown, Loader2, PackagePlus, Search } from "lucide-react";
 import { fetchInventory, variantsFor } from "@/lib/db";
+import { useAccess } from "@/lib/access";
 import { receiveDelivery } from "@/lib/server-fns";
 import { friendlyError, markStale } from "@/lib/sync";
 import { cn } from "@/lib/utils";
@@ -12,6 +13,8 @@ const box =
 
 export default function RestockView() {
   const queryClient = useQueryClient();
+  const { profile } = useAccess();
+  const canCost = Boolean(profile?.canViewFinancials);
   const { data, isLoading } = useQuery({ queryKey: ["inventory"], queryFn: fetchInventory });
 
   const [term, setTerm] = useState("");
@@ -53,7 +56,7 @@ export default function RestockView() {
     }
     if (entries.length === 0) return setError("Type how many arrived for at least one size.");
 
-    const costsList = Object.entries(costs)
+    const costsList = !canCost ? [] : Object.entries(costs)
       .filter(([, value]) => String(value).trim() !== "")
       .map(([product_id, value]) => ({ product_id, cost: Number(value) }));
 
@@ -82,8 +85,8 @@ export default function RestockView() {
           <ArrowLeft className="h-4 w-4" />
         </Link>
         <div className="min-w-0">
-          <h1 className="text-[22px] font-extrabold tracking-tight">Restock</h1>
-          <p className="text-sm text-muted-foreground">Type what arrived, then save the whole delivery.</p>
+          <h1 className="text-[22px] font-extrabold tracking-tight">Receive delivery</h1>
+          <p className="text-sm text-muted-foreground">Type how many of each size arrived, then save the whole delivery.</p>
         </div>
       </div>
 
@@ -169,6 +172,7 @@ export default function RestockView() {
                       )}
                     </div>
 
+                    {canCost && (
                     <label className="flex items-center gap-2 border-t border-border px-3 py-2.5">
                       <span className="text-[11px] font-semibold">New cost per unit</span>
                       <input
@@ -182,6 +186,7 @@ export default function RestockView() {
                         className={`${box} ml-auto w-20 text-center`}
                       />
                     </label>
+                    )}
                   </div>
                 )}
               </div>

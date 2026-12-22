@@ -12,10 +12,17 @@ export const Route = createRootRoute({
       { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" },
       { title: "MidMo Sneakers — Inventory" },
       { name: "description", content: "Private inventory and sales tracker for MidMo Sneakers." },
+      { name: "theme-color", content: "#2f54eb" },
+      { name: "apple-mobile-web-app-capable", content: "yes" },
+      { name: "mobile-web-app-capable", content: "yes" },
+      { name: "apple-mobile-web-app-status-bar-style", content: "default" },
+      { name: "apple-mobile-web-app-title", content: "MidMo" },
     ],
     links: [
       { rel: "stylesheet", href: appCss },
       { rel: "icon", href: "/logo.jpeg" },
+      { rel: "manifest", href: "/manifest.webmanifest" },
+      { rel: "apple-touch-icon", href: "/apple-touch-icon.png" },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
       { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
       {

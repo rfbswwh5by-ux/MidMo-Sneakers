@@ -40,8 +40,18 @@ function EditProductPage() {
         </Link>
         <div className="min-w-0">
           <h1 className="truncate text-[22px] font-extrabold tracking-tight">{product.name}</h1>
-          <p className="text-sm text-muted-foreground">{product.brand} · {product.category}</p>
+          <p className="text-sm text-muted-foreground">{[product.brand, product.color, product.category].filter(Boolean).join(" · ")}</p>
         </div>
+      </div>
+      <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-primary/20 bg-primary/5 px-3.5 py-2.5 text-xs">
+        <span className="text-muted-foreground">Photos, SKU and notes for this one color.</span>
+        <Link
+          to="/inventory/style"
+          search={{ id: product.id }}
+          className="ml-auto inline-flex h-8 items-center rounded-full bg-primary px-3 font-semibold text-primary-foreground"
+        >
+          Manage style
+        </Link>
       </div>
       <ProductForm
         product={product}

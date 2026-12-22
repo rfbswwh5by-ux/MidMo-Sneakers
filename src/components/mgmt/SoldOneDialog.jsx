@@ -1,3 +1,4 @@
+import PriceWarning from "@/components/mgmt/PriceWarning";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Loader2, Minus, Plus } from "lucide-react";
@@ -118,6 +119,7 @@ export default function SoldOneDialog({ target, onOpenChange, onSold }) {
                 className={cn(field, "pl-7")}
               />
             </div>
+            <PriceWarning price={price} cost={product.cost} />
           </label>
 
           <div>

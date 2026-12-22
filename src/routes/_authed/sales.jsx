@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Download, Loader2, ReceiptText, RotateCcw, Search, Trash2 } from "lucide-react";
 import PageHeader from "@/components/mgmt/PageHeader";
@@ -21,7 +21,7 @@ import { DATE_FIELD, DATE_INPUT } from "@/lib/inputClasses";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/_authed/sales")({
-  validateSearch: (search) => ({ new: search.new || undefined }),
+  validateSearch: (search) => ({ new: search.new || undefined, q: typeof search.q === "string" ? search.q : undefined }),
   head: () => ({ meta: [{ title: "Sales — MidMo Sneakers" }] }),
   component: SalesPage,
 });
@@ -33,6 +33,13 @@ function SalesPage() {
   const { profile } = useAccess();
   const queryClient = useQueryClient();
   const [saleOpen, setSaleOpen] = useState(Boolean(search.new));
+  // Quick action "+ → Record sale" opens the sale form even if Sales is already open.
+  useEffect(() => {
+    if (search.new) setSaleOpen(true);
+  }, [search.new]);
+  useEffect(() => {
+    if (search.q) setTerm(search.q);
+  }, [search.q]);
   const [term, setTerm] = useState("");
   const [method, setMethod] = useState("");
   const [pay, setPay] = useState("");

@@ -278,7 +278,7 @@ export default function ProductForm({ product, variants: initialVariants = [], c
         <section className="rounded-2xl border border-border bg-white p-4 sm:p-5">
           <h2 className="text-sm font-bold">Same item?</h2>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            If this is another colorway of something you already have, pick it and the price and cost carry over.
+            If this is another color of something you already have, pick it and the price and cost carry over.
           </p>
           <select value={sameAs} onChange={(e) => chooseSameAs(e.target.value)} className={`${inputClass} mt-3`}>
             <option value="">No, it's a new item</option>
@@ -313,7 +313,7 @@ export default function ProductForm({ product, variants: initialVariants = [], c
           </label>
         </div>
         <label className="block">
-          <span className="mb-1.5 block text-xs font-semibold">Colorway</span>
+          <span className="mb-1.5 block text-xs font-semibold">Color</span>
           <input value={form.color} onChange={set("color")} className={inputClass} placeholder="White / Black" />
         </label>
         <div className="grid grid-cols-2 gap-3.5">
@@ -321,10 +321,12 @@ export default function ProductForm({ product, variants: initialVariants = [], c
             <span className="mb-1.5 block text-xs font-semibold">Price *</span>
             <input value={form.price} onChange={set("price")} inputMode="decimal" className={inputClass} placeholder="180" />
           </label>
-          <label className="block">
-            <span className="mb-1.5 block text-xs font-semibold">Cost</span>
-            <input value={form.cost} onChange={set("cost")} inputMode="decimal" className={inputClass} placeholder="120" />
-          </label>
+          {profile.canViewFinancials && (
+            <label className="block">
+              <span className="mb-1.5 block text-xs font-semibold">Cost</span>
+              <input value={form.cost} onChange={set("cost")} inputMode="decimal" className={inputClass} placeholder="120" />
+            </label>
+          )}
         </div>
         {profile.isOwner && (
           <label className="block">

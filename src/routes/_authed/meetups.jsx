@@ -18,7 +18,7 @@ import { formatDayLabel, formatTime, todayISO } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/_authed/meetups")({
-  validateSearch: (search) => ({ open: search.open || undefined, filter: search.filter || undefined }),
+  validateSearch: (search) => ({ open: search.open || undefined, filter: search.filter || undefined, new: search.new || undefined }),
   head: () => ({ meta: [{ title: "Meetups — MidMo Sneakers" }] }),
   component: MeetupsPage,
 });
@@ -61,6 +61,14 @@ export default function MeetupsPage() {
   useEffect(() => {
     setFilter(search.filter || "upcoming");
   }, [search.filter]);
+
+  // Quick action "+ → New meetup" opens the new-meetup form right away.
+  useEffect(() => {
+    if (!search.new) return;
+    setEditing(null);
+    setDefaultDate(null);
+    setDialogOpen(true);
+  }, [search.new]);
 
   // Opening a meetup from a reserved badge deep-links straight into its details.
   const openedRef = useRef("");

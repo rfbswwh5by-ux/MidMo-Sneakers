@@ -43,6 +43,10 @@ function InventoryPage() {
   const queryClient = useQueryClient();
   const search = Route.useSearch();
   const [importOpen, setImportOpen] = useState(Boolean(search.import));
+  // "Import stock" from the More menu can land here while this page is already open.
+  useEffect(() => {
+    if (search.import) setImportOpen(true);
+  }, [search.import]);
   const [term, setTerm] = useState(() => savedFilters().term || "");
   const [category, setCategory] = useState(() => savedFilters().category || "");
   const [brand, setBrand] = useState(() => savedFilters().brand || "");
@@ -174,7 +178,7 @@ function InventoryPage() {
         narrowed
           ? `${groups.length} of ${allGroups.length} styles`
           : `${allGroups.length} style${allGroups.length === 1 ? "" : "s"}`,
-        `${rows.length} colorway${rows.length === 1 ? "" : "s"}`,
+        `${rows.length} color${rows.length === 1 ? "" : "s"}`,
         `${totals.available} available`,
         `${totals.reserved} reserved`,
       ].join(" · ");
@@ -309,7 +313,7 @@ function InventoryPage() {
         <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary/10">
           <PackagePlus className="h-4 w-4" />
         </span>
-        <span className="leading-tight">Restock / receive delivery</span>
+        <span className="leading-tight">Receive delivery <span className="font-normal text-primary/70">· add boxes that arrived</span></span>
       </Link>
 
       {profile.isOwner && rows.length > 0 && (
@@ -347,7 +351,7 @@ function InventoryPage() {
         <FilterChip active={stock === "in"} onClick={() => setStock("in")}>In stock</FilterChip>
         <FilterChip active={stock === "low"} onClick={() => setStock("low")}>Low stock</FilterChip>
         <FilterChip active={stock === "out"} onClick={() => setStock("out")}>Out of stock</FilterChip>
-        <FilterChip active={stock === "restock"} onClick={() => setStock("restock")}>Running low</FilterChip>
+        <FilterChip active={stock === "restock"} onClick={() => setStock("restock")}>Order list</FilterChip>
         <FilterChip active={stock === "noprice"} onClick={() => setStock("noprice")}>Missing price</FilterChip>
       </div>
 
@@ -408,6 +412,7 @@ function InventoryPage() {
             rows={tabRestockRows}
             filter={restockFilterLabel({ term, brand, category, size })}
             outOnly={stock === "out"}
+            view={stock === "out" ? "Out of stock" : "Low stock"}
             label={
               tabRestockRows.length +
               (stock === "out" ? " sold-out size" : " low / out size") +
@@ -438,7 +443,7 @@ function InventoryPage() {
           <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2 rounded-2xl border border-border bg-white p-2.5 shadow-lg">
             <p className="min-w-0 flex-1 basis-full text-xs font-semibold sm:basis-auto">
               {plural(selectedStyles, "style")}
-              {partialStyles > 0 ? " + " + plural(partialStyles, "partial style") : ""} · {plural(selected.size, "colorway")} selected
+              {partialStyles > 0 ? " + " + plural(partialStyles, "partial style") : ""} · {plural(selected.size, "color")} selected
             </p>
             <button
               type="button"
@@ -478,10 +483,10 @@ function InventoryPage() {
       <ConfirmDialog
         open={deleteAsk}
         onOpenChange={setDeleteAsk}
-        title={"Delete " + plural(selected.size, "colorway") + "?"}
+        title={"Delete " + plural(selected.size, "color") + "?"}
         description={
           "This removes " + plural(selectedStyles + partialStyles, "style") +
-          " (" + plural(selected.size, "colorway") + ", " + plural(selectedSizes, "size") + ") from inventory. Past sales keep their own records." +
+          " (" + plural(selected.size, "color") + ", " + plural(selectedSizes, "size") + ") from inventory. Past sales keep their own records." +
           (heldMeetups > 0 ? " Warning: " + plural(heldMeetups, "active meetup") + (heldMeetups === 1 ? " still holds" : " still hold") + " items from this selection." : "")
         }
         confirmLabel="Delete"

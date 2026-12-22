@@ -16,6 +16,7 @@ import { PAYMENT_METHODS } from "@/lib/paymentMethods";
 import { recordOrder } from "@/lib/server-fns";
 import { friendlyError, markStale, patchList, patchVariants, queueWrite, upsertRecord, withRetry } from "@/lib/sync";
 import { cn } from "@/lib/utils";
+import PriceWarning from "@/components/mgmt/PriceWarning";
 import { DATE_FIELD, DATE_INPUT } from "@/lib/inputClasses";
 
 const METHODS = PAYMENT_METHODS;
@@ -192,6 +193,10 @@ export default function SaleDialog({ open, onOpenChange, prefill, onRecorded }) 
                         {money((Number(line.price) || 0) * line.quantity)}
                       </span>
                     </div>
+                    <PriceWarning
+                      price={line.price}
+                      cost={inventory?.products?.find((p) => p.id === line.product_id)?.cost}
+                    />
                   </div>
                 ))}
               </div>

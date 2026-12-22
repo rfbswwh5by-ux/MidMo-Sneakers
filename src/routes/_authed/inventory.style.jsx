@@ -13,6 +13,7 @@ import { isOpenHold } from "@/lib/holds";
 import { useAccess } from "@/lib/access";
 import { friendlyError, markStale } from "@/lib/sync";
 import { cn } from "@/lib/utils";
+import { toast } from "sonner";
 import { CATEGORIES } from "@/lib/sizePresets";
 import {
   addStyleColorway,
@@ -304,7 +305,7 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
     setError("");
     try {
       const res = await updateStyleBulk({ data: patch });
-      await onSaved("Saved to " + res.updated + " colorway" + (res.updated === 1 ? "" : "s") + ".");
+      await onSaved("Saved to " + res.updated + " color" + (res.updated === 1 ? "" : "s") + ".");
     } catch (err) {
       setError(friendlyError(err, "Could not save the style."));
     } finally {
@@ -325,7 +326,7 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-bold">Style details</span>
           <span className="block truncate text-xs text-muted-foreground">
-            Edit all colorways (price, name, brand{canViewFinancials ? ", cost, profit" : ""}…)
+            Edit all colors (price, name, brand{canViewFinancials ? ", cost, profit" : ""}…)
           </span>
         </span>
         <ChevronDown className={cn("h-4 w-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
@@ -354,16 +355,16 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
             <option value="hidden">Hidden</option>
           </select>
         </Field>
-        <Field label={prices.length === 1 ? "Price (all colorways)" : "Price (mixed: " + prices.map(money).join(", ") + ")"}>
+        <Field label={prices.length === 1 ? "Price (all colors)" : "Price (mixed: " + prices.map(money).join(", ") + ")"}>
           <input value={form.price} onChange={setMoney("price")} inputMode="decimal" placeholder="Leave blank to keep" className={inputClass} />
         </Field>
         {canViewFinancials && (
-          <Field label={costs.length === 1 ? "Cost (all colorways)" : "Cost (mixed)"}>
+          <Field label={costs.length === 1 ? "Cost (all colors)" : "Cost (mixed)"}>
             <input value={form.cost} onChange={setMoney("cost")} inputMode="decimal" placeholder="Leave blank to keep" className={inputClass} />
           </Field>
         )}
         {canViewFinancials && (
-          <Field label="Profit (all colorways)">
+          <Field label="Profit (all colors)">
             <input
               value={form.profit}
               onChange={setMoney("profit")}
@@ -383,7 +384,7 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
         className="mt-3 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-primary px-5 text-sm font-semibold text-primary-foreground disabled:opacity-60"
       >
         {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-        Save to all colorways
+        Save to all colors
       </button>
       </div>
       )}
@@ -495,10 +496,10 @@ function ColorwayList({
       setConfirm(false);
       setPicked(new Set());
       setSelecting(false);
-      onNotice("Deleted " + res.colorways + " colorway" + (res.colorways === 1 ? "" : "s") + " (" + res.sizes + " sizes).");
+      onNotice("Deleted " + res.colorways + " color" + (res.colorways === 1 ? "" : "s") + " (" + res.sizes + " sizes).");
       await onChanged();
     } catch (err) {
-      setError(friendlyError(err, "Could not delete those colorways."));
+      setError(friendlyError(err, "Could not delete those colors."));
     } finally {
       setBusy(false);
     }
@@ -507,7 +508,7 @@ function ColorwayList({
   return (
     <section className="mt-3">
       <div className="mb-2 flex items-center justify-between gap-2">
-        <h2 className="text-sm font-bold">Colorways & sizes</h2>
+        <h2 className="text-sm font-bold">Colors & sizes</h2>
         {canDelete && colorways.length > 0 && (
           <button
             type="button"
@@ -628,11 +629,11 @@ function ColorwayList({
       <ConfirmDialog
         open={confirm}
         onOpenChange={setConfirm}
-        title={"Delete " + pickedList.length + " colorway" + (pickedList.length === 1 ? "" : "s") + "?"}
+        title={"Delete " + pickedList.length + " color" + (pickedList.length === 1 ? "" : "s") + "?"}
         description={
-          "This removes " + pickedList.length + " colorway" + (pickedList.length === 1 ? "" : "s") + " and " +
+          "This removes " + pickedList.length + " color" + (pickedList.length === 1 ? "" : "s") + " and " +
           pickedSizes.length + " size" + (pickedSizes.length === 1 ? "" : "s") + " from inventory. Past sales keep their own records." +
-          (holds.open > 0 ? " Warning: " + holds.open + " active meetup" + (holds.open === 1 ? " still holds" : "s still hold") + " items from these colorways." : "")
+          (holds.open > 0 ? " Warning: " + holds.open + " active meetup" + (holds.open === 1 ? " still holds" : "s still hold") + " items from these colors." : "")
         }
         confirmLabel="Delete"
         tone="danger"
@@ -685,7 +686,7 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
       if (items.length) await setVariantQuantities({ data: { items } });
       setZeroAsk(false);
       onNotice(label + " zeroed out.");
-    }, "Could not zero out that colorway.");
+    }, "Could not zero out that color.");
 
   const removeEmpty = () =>
     run(async () => {
@@ -806,7 +807,24 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
                         disabled={busy}
                         onClick={() =>
                           run(async () => {
+                            const before = Number(v.quantity) || 0;
                             await setVariantQuantities({ data: { items: [{ variant_id: v.id, quantity: 0 }] } });
+                            if (before > 0) {
+                              toast("Size " + v.size + " zeroed out (was " + before + ")", {
+                                duration: 5000,
+                                action: {
+                                  label: "Undo",
+                                  onClick: async () => {
+                                    try {
+                                      await setVariantQuantities({ data: { items: [{ variant_id: v.id, quantity: before }] } });
+                                      await onChanged();
+                                    } catch {
+                                      toast.error("Couldn't undo that.");
+                                    }
+                                  },
+                                },
+                              });
+                            }
                           }, "Could not zero out that size.")
                         }
                         aria-label={"Zero out size " + v.size}
@@ -1071,7 +1089,7 @@ function AddColorway({ seed, onAdded, onNotice }) {
       setOpen(false);
       await onAdded(res?.id);
     } catch (err) {
-      setError(friendlyError(err, "Could not add that colorway."));
+      setError(friendlyError(err, "Could not add that color."));
     } finally {
       setBusy(false);
     }
@@ -1155,7 +1173,7 @@ function DeleteStyle({ group, members, variants, meetups, onDeleted }) {
         onOpenChange={setAsk}
         title={"Delete " + group.name + "?"}
         description={
-          "This removes the whole style: " + members.length + " colorway" + (members.length === 1 ? "" : "s") + " and " +
+          "This removes the whole style: " + members.length + " color" + (members.length === 1 ? "" : "s") + " and " +
           variants.length + " size" + (variants.length === 1 ? "" : "s") + ". Past sales keep their own records." +
           (holds.open > 0 ? " Warning: " + holds.open + " active meetup" + (holds.open === 1 ? " still holds" : "s still hold") + " items from this style." : "")
         }
