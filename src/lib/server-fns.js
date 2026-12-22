@@ -5,6 +5,7 @@ import { serviceClient as svc } from "@/lib/entities.server";
 import { staffProfile } from "@/lib/staff";
 import { addDaysISO, todayISO } from "@/lib/format";
 import { HOLDS_STOCK, holdsByVariant } from "@/lib/holds";
+import { stripFinancials } from "@/lib/data-fns";
 
 const arr = (res) => (Array.isArray(res) ? res : res?.items ?? []);
 const nowISO = () => new Date().toISOString();
@@ -66,7 +67,7 @@ async function recomputeProduct(client, productId, holds) {
 export const getDashboard = createServerFn({ method: "GET" })
   .middleware([requireAccess])
   .handler(async ({ context }) => {
-    requireTeam(context.user);
+    const profile = requireTeam(context.user);
     const client = svc;
     const [settings, products, variants, sales, meetups] = await Promise.all([
       getSettings(client),
@@ -138,7 +139,7 @@ export const getDashboard = createServerFn({ method: "GET" })
       0,
     );
 
-    return {
+    const summary = {
       styleCount: styles.size,
       todayMeetups: {
         count: openToday.length,
@@ -168,6 +169,10 @@ export const getDashboard = createServerFn({ method: "GET" })
         sale_date: sale.sale_date,
       })),
     };
+    if (profile.canViewFinancials) return summary;
+    // Partners don't see money on the Overview, so it isn't sent to them either.
+    const { inventoryValue: _iv, retailValue: _rv, profit30: _p30, todayProfit: _tp, todayRevenue: _tr, revenue30: _r30, ...visible } = summary;
+    return visible;
   });
 
 export const recordOrder = createServerFn({ method: "POST" })
@@ -336,9 +341,10 @@ export const recordOrder = createServerFn({ method: "POST" })
       await recomputeProduct(client, productId, holdsAfter);
     }
 
+    const seesMoney = staffProfile(context.user).canViewFinancials;
     return {
       order_id: orderId,
-      sales: created,
+      sales: seesMoney ? created : created.map(stripFinancials),
       meetup,
       count: created.length,
       total: created.reduce((sum, s) => sum + (Number(s.sale_price) || 0) * (Number(s.quantity) || 0), 0),
@@ -605,7 +611,7 @@ export const saveProduct = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data, context }) => {
-    requireTeam(context.user);
+    const profile = requireTeam(context.user);
     const client = svc;
     const { variants, id, ...fields } = data;
 
@@ -615,6 +621,13 @@ export const saveProduct = createServerFn({ method: "POST" })
       cost: fields.cost ?? 0,
       images: fields.images ?? [],
     };
+    // Cost is financial: anyone without financial access can neither see nor
+    // change it. On edit their cost is dropped (the stored cost stays); on a
+    // new product it starts at 0.
+    if (!profile.canViewFinancials) {
+      if (id) delete payload.cost;
+      else payload.cost = 0;
+    }
 
     let product;
     if (id) {
@@ -660,7 +673,8 @@ export const saveProduct = createServerFn({ method: "POST" })
       product.id,
       `${payload.name} · ${payload.brand}`,
     );
-    return { ...product, availability };
+    const saved = { ...product, availability };
+    return staffProfile(context.user).canViewFinancials ? saved : stripFinancials(saved);
   });
 
 export const deleteProduct = createServerFn({ method: "POST" })
@@ -1811,6 +1825,44 @@ export const updateStyleBulk = createServerFn({ method: "POST" })
     return { updated: res.updated, ids };
   });
 
+// Changes the price (and, for people with financial access, the cost) of ONE
+// colorway. Only those two fields are written, so photos, sizes, description,
+// SKU, visibility and everything else stay exactly as they were.
+export const updateColorwayPricing = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      product_id: z.string().min(1),
+      price: z.coerce.number().min(0).optional(),
+      cost: z.coerce.number().min(0).optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    const profile = requireTeam(context.user);
+    const client = svc;
+    const patch = {};
+    if (data.price !== undefined) patch.price = Math.round(data.price * 100) / 100;
+    // Cost is a financial field: anyone without financial access can neither
+    // see it nor change it, whatever the request contains.
+    if (data.cost !== undefined && profile.canViewFinancials) patch.cost = Math.round(data.cost * 100) / 100;
+    const before = await client.entities.Product.get(data.product_id);
+    if (Object.keys(patch).length === 0) return { ok: true, id: data.product_id };
+    const product = await client.entities.Product.update(data.product_id, patch);
+    await logActivity(
+      client,
+      context.user,
+      "Pricing updated",
+      "Product",
+      data.product_id,
+      [before?.name, before?.color].filter(Boolean).join(" · ") +
+        " · " +
+        Object.entries(patch)
+          .map(([k, v]) => k + ": " + v)
+          .join(", "),
+    );
+    return { ok: true, id: product.id, price: product.price };
+  });
+
 // Sets exact on-hand counts for several sizes at once (typed quantities and
 // "Zero out").
 export const setVariantQuantities = createServerFn({ method: "POST" })
@@ -2002,4 +2054,75 @@ export const deleteVariantsBulk = createServerFn({ method: "POST" })
       );
     }
     return { deleted: removable.length, skipped: variants.length - removable.length };
+  });
+
+// Copies one colorway (its sizes, price and cost) into a new color of the same
+// style. Quantities start at 0 unless "copy quantities" is picked, so a new
+// color drop never doubles stock by accident. Anyone on the team can do this,
+// like adding a colorway; the source cost is copied on the server only and is
+// never part of the reply, so a Partner never learns it.
+export const duplicateColorway = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .validator(
+    z.object({
+      product_id: z.string().min(1),
+      color: z.string().trim().min(1, "Type a name for the new color.").max(200),
+      copy_quantities: z.boolean().optional(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    requireTeam(context.user);
+    const client = svc;
+    const source = await client.entities.Product.get(data.product_id).catch(() => null);
+    if (!source) throw new Error("That colorway is no longer in inventory.");
+    const { members } = await styleMembers(client, source.id);
+    const memberIds = members.map((p) => p.id);
+    const styleVariants = await loadVariantsOf(client, memberIds);
+    const taken = new Set([...members.map((p) => norm(p.color)), ...styleVariants.map((v) => norm(v.color))]);
+    if (taken.has(norm(data.color))) throw new Error(source.name + ' already has a "' + data.color + '" colorway.');
+
+    const sourceVariants = styleVariants
+      .filter((v) => v.product_id === source.id)
+      .sort((a, b) => (parseFloat(a.size) || 0) - (parseFloat(b.size) || 0));
+    const sizes = [];
+    for (const v of sourceVariants) {
+      if (!sizes.some((x) => norm(x.size) === norm(v.size))) sizes.push(v);
+    }
+    const qtyOf = (v) => (data.copy_quantities ? Math.max(0, Number(v.quantity) || 0) : 0);
+    const onHand = sizes.reduce((sum, v) => sum + qtyOf(v), 0);
+    const product = await client.entities.Product.create({
+      name: source.name,
+      brand: source.brand,
+      category: source.category || "Sneakers",
+      model: source.model || "",
+      color: data.color,
+      condition: source.condition || "",
+      description: "",
+      sku: "",
+      cost: Number(source.cost) || 0,
+      price: Number(source.price) || 0,
+      visibility: source.visibility === "hidden" ? "hidden" : "public",
+      images: [],
+      availability: onHand > 0 ? "available" : "sold",
+    });
+    for (const v of sizes) {
+      await client.entities.ProductVariant.create({
+        product_id: product.id,
+        size: String(v.size),
+        color: data.color,
+        sku: "",
+        quantity: qtyOf(v),
+        sold: 0,
+      });
+    }
+    await logActivity(
+      client,
+      context.user,
+      "Colorway duplicated",
+      "Product",
+      product.id,
+      source.name + " · " + (source.color || "Default") + " → " + data.color + " · " + sizes.length + " sizes" +
+        (data.copy_quantities ? " with quantities" : " at 0"),
+    );
+    return { id: product.id, color: data.color, sizes: sizes.length };
   });

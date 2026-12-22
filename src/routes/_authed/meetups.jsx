@@ -9,6 +9,7 @@ import MeetupDetailDialog from "@/components/mgmt/MeetupDetailDialog";
 import TodayMeetups from "@/components/mgmt/TodayMeetups";
 import MeetupCalendar from "@/components/mgmt/MeetupCalendar";
 import RescheduleButton from "@/components/mgmt/RescheduleButton";
+import CopyMeetupButton from "@/components/mgmt/CopyMeetupButton";
 import SaleDialog from "@/components/mgmt/SaleDialog";
 import StatusPill from "@/components/shared/StatusPill";
 import { getMeetupsData } from "@/lib/data-fns";
@@ -285,11 +286,12 @@ export default function MeetupsPage() {
                       )}
                     </div>
                   </button>
-                  {OPEN_STATUSES.includes(meetup.status) && !meetup.sale_order_id && (
-                    <div className="px-4 pb-3 sm:shrink-0 sm:px-0 sm:pb-0">
-                      <RescheduleButton meetup={meetup} onSaved={patchMeetup} compact className="w-full sm:w-auto" />
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2 px-4 pb-3 sm:shrink-0 sm:px-0 sm:pb-0">
+                    <CopyMeetupButton meetup={meetup} />
+                    {OPEN_STATUSES.includes(meetup.status) && !meetup.sale_order_id && (
+                      <RescheduleButton meetup={meetup} onSaved={patchMeetup} compact />
+                    )}
+                  </div>
                   </div>
                 </li>
               );

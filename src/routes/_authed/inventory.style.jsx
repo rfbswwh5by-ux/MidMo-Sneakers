@@ -1,7 +1,9 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ChevronDown, ExternalLink, Loader2, Plus, Search, Trash2 } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Copy, ExternalLink, Loader2, Plus, Search, Trash2 } from "lucide-react";
+import SoldOneDialog from "@/components/mgmt/SoldOneDialog";
+import DuplicateColorDialog from "@/components/mgmt/DuplicateColorDialog";
 import ConfirmDialog from "@/components/mgmt/ConfirmDialog";
 import StockStepper from "@/components/mgmt/StockStepper";
 import { availableOf, fetchInventory, productStock, variantsFor } from "@/lib/db";
@@ -18,6 +20,7 @@ import {
   deleteProductsBulk,
   deleteVariantsBulk,
   setVariantQuantities,
+  updateColorwayPricing,
   updateStyleBulk,
 } from "@/lib/server-fns";
 
@@ -31,6 +34,71 @@ const inputClass =
   "h-11 w-full min-w-0 rounded-xl border border-border bg-white px-3.5 text-[16px] sm:text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/15";
 const smallBtn =
   "inline-flex h-9 items-center gap-1 rounded-lg border border-border bg-white px-3 text-xs font-semibold disabled:opacity-50";
+
+// ---- Pricing math (Price, Cost, Profit) -------------------------------------
+// Money is always rounded to whole cents so nothing shows 40.00000000001.
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+const numOrNull = (s) => {
+  if (s === "" || s === null || s === undefined) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+};
+const moneyStr = (n) => String(round2(n));
+// Keeps digits, one dot and (for profit) an optional leading minus.
+const cleanMoney = (raw, allowNegative = false) => {
+  let s = String(raw).replace(allowNegative ? /[^0-9.-]/g : /[^0-9.]/g, "");
+  const neg = allowNegative && s.startsWith("-");
+  s = s.replace(/-/g, "");
+  const i = s.indexOf(".");
+  if (i !== -1) s = s.slice(0, i + 1) + s.slice(i + 1).replace(/\./g, "");
+  return (neg ? "-" : "") + s;
+};
+const profitStr = (price, cost) => {
+  const p = numOrNull(price);
+  const c = numOrNull(cost);
+  return p !== null && c !== null ? moneyStr(p - c) : "";
+};
+
+// One step of the Price / Cost / Profit editor.
+//  - Editing Price or Cost recomputes Profit = Price - Cost.
+//  - Editing Profit works out the missing side:
+//      * the user typed Price more recently than Cost  -> Cost = Price - Profit
+//      * the user typed Cost more recently than Price   -> Price = Cost + Profit
+//      * neither typed: if Cost is 0/blank but Price > 0 -> Cost = Price - Profit
+//        (e.g. imported at $0/$0: Price 120, Profit 45 -> Cost 75)
+//        otherwise keep Cost and set Price = Cost + Profit.
+// "anchor" remembers which of Price/Cost the user typed last.
+function pricingStep(state, field, raw) {
+  const next = { ...state, [field]: cleanMoney(raw, field === "profit"), hint: "" };
+  const p = numOrNull(next.price);
+  const c = numOrNull(next.cost);
+  const f = numOrNull(next.profit);
+  if (field === "price" || field === "cost") {
+    next.anchor = field;
+    next.profit = profitStr(next.price, next.cost);
+    return next;
+  }
+  if (f === null) return next;
+  let deriveCost;
+  if (state.anchor === "price") deriveCost = true;
+  else if (state.anchor === "cost") deriveCost = false;
+  else deriveCost = (c === null || c === 0) && p !== null && p > 0;
+  if (deriveCost && p !== null) {
+    const cost = round2(p - f);
+    next.cost = moneyStr(cost);
+    next.hint =
+      cost < 0
+        ? "Profit is more than the price, so cost would be below $0."
+        : "Cost set to " + money(cost) + " from Price − Profit";
+  } else if (!deriveCost) {
+    next.price = moneyStr((c ?? 0) + f);
+    next.hint = "Profit auto-calculates Price (Cost + Profit)";
+  }
+  return next;
+}
+
+const priceInputClass =
+  "h-10 w-full min-w-0 rounded-lg border border-border bg-white px-2 text-[16px] tabular-nums outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/15 sm:text-sm";
 
 const styleKey = (p) =>
   String(p?.name || "").trim().toLowerCase() + "|" + String(p?.brand || "").trim().toLowerCase();
@@ -145,6 +213,12 @@ function StylePage() {
         canViewFinancials={profile.canViewFinancials}
         onChanged={refresh}
         onNotice={setNotice}
+        onDuplicated={async (newId) => {
+          if (newId) setExpanded((cur) => new Set([...(cur ?? []), newId]));
+          setColorQuery("");
+          setInStockOnly(false);
+          await refresh();
+        }}
       />
 
       <AddColorway
@@ -193,11 +267,16 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
     price: prices.length === 1 ? String(prices[0]) : "",
     cost: costs.length === 1 ? String(costs[0]) : "",
   };
-  const [form, setForm] = useState(initial);
+  const initialProfit =
+    canViewFinancials && initial.price !== "" && initial.cost !== "" ? profitStr(initial.price, initial.cost) : "";
+  const [form, setForm] = useState({ ...initial, profit: initialProfit, anchor: null, hint: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [open, setOpen] = useState(false);
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
+  // Price / Cost / Profit share the same live two-way math as each colorway.
+  const setMoney = (key) => (e) =>
+    setForm((f) => (canViewFinancials ? pricingStep(f, key, e.target.value) : { ...f, [key]: cleanMoney(e.target.value) }));
 
   const save = async () => {
     const patch = { product_id: seed.id };
@@ -215,6 +294,10 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
     }
     if ([patch.price, patch.cost].some((n) => n !== undefined && (Number.isNaN(n) || n < 0))) {
       setError("Price and cost must be 0 or more.");
+      return;
+    }
+    if (canViewFinancials && form.profit !== "" && form.profit !== initialProfit && patch.price === undefined && patch.cost === undefined) {
+      setError("Enter a price or cost along with the profit.");
       return;
     }
     setBusy(true);
@@ -242,7 +325,7 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-bold">Style details</span>
           <span className="block truncate text-xs text-muted-foreground">
-            Edit all colorways (price, name, brand{canViewFinancials ? ", cost" : ""}…)
+            Edit all colorways (price, name, brand{canViewFinancials ? ", cost, profit" : ""}…)
           </span>
         </span>
         <ChevronDown className={cn("h-4 w-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
@@ -272,14 +355,26 @@ function StyleDetails({ seed, members, canViewFinancials, onSaved }) {
           </select>
         </Field>
         <Field label={prices.length === 1 ? "Price (all colorways)" : "Price (mixed: " + prices.map(money).join(", ") + ")"}>
-          <input value={form.price} onChange={set("price")} inputMode="decimal" placeholder="Leave blank to keep" className={inputClass} />
+          <input value={form.price} onChange={setMoney("price")} inputMode="decimal" placeholder="Leave blank to keep" className={inputClass} />
         </Field>
         {canViewFinancials && (
           <Field label={costs.length === 1 ? "Cost (all colorways)" : "Cost (mixed)"}>
-            <input value={form.cost} onChange={set("cost")} inputMode="decimal" placeholder="Leave blank to keep" className={inputClass} />
+            <input value={form.cost} onChange={setMoney("cost")} inputMode="decimal" placeholder="Leave blank to keep" className={inputClass} />
+          </Field>
+        )}
+        {canViewFinancials && (
+          <Field label="Profit (all colorways)">
+            <input
+              value={form.profit}
+              onChange={setMoney("profit")}
+              inputMode="decimal"
+              placeholder="Price − Cost"
+              className={cn(inputClass, numOrNull(form.profit) !== null && Number(form.profit) < 0 && "text-red-600")}
+            />
           </Field>
         )}
       </div>
+      {canViewFinancials && form.hint && <p className="mt-1.5 text-[11px] text-muted-foreground">{form.hint}</p>}
       {error && <p className="mt-2 text-xs font-medium text-red-600">{error}</p>}
       <button
         type="button"
@@ -327,6 +422,7 @@ function ColorwayList({
   canViewFinancials,
   onChanged,
   onNotice,
+  onDuplicated,
   expanded,
   setExpanded,
   colorQuery,
@@ -334,7 +430,9 @@ function ColorwayList({
   inStockOnly,
   setInStockOnly,
 }) {
+  const [selling, setSelling] = useState(null);
   const [selecting, setSelecting] = useState(false);
+  const [duplicating, setDuplicating] = useState(null);
   const [picked, setPicked] = useState(() => new Set());
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -502,9 +600,30 @@ function ColorwayList({
             canViewFinancials={canViewFinancials}
             onChanged={onChanged}
             onNotice={onNotice}
+            onSell={(variant) => setSelling({ product: c.product, variant, label: c.label, available: availableOf(variant) })}
+            onDuplicate={() => setDuplicating(c)}
           />
         ))}
       </div>
+
+      <SoldOneDialog
+        target={selling}
+        onOpenChange={(v) => !v && setSelling(null)}
+        onSold={async (msg) => {
+          onNotice(msg);
+          await onChanged();
+        }}
+      />
+      <DuplicateColorDialog
+        source={duplicating}
+        existingNames={colorways.flatMap((c) => [c.label, c.product.color]).filter(Boolean)}
+        canViewFinancials={canViewFinancials}
+        onOpenChange={(v) => !v && setDuplicating(null)}
+        onDuplicated={async (res) => {
+          onNotice("Duplicated as " + res.color + ".");
+          await onDuplicated?.(res.id);
+        }}
+      />
 
       <ConfirmDialog
         open={confirm}
@@ -533,7 +652,7 @@ function sizeSummary(sizes) {
   return sizes.length + " size" + (sizes.length === 1 ? "" : "s");
 }
 
-function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onToggle, canViewFinancials, onChanged, onNotice }) {
+function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onToggle, canViewFinancials, onChanged, onNotice, onSell, onDuplicate }) {
   const { product, label, sizes } = colorway;
   const available = sizes.reduce((s, v) => s + availableOf(v), 0);
   const reserved = sizes.reduce((s, v) => s + (Number(v.reserved) || 0), 0);
@@ -615,6 +734,9 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
           <span className="min-w-0 flex-1">
             <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
               <span className="max-w-full truncate text-sm font-semibold">{label}</span>
+              {!(Number(product.price) > 0) && (
+                <span className="shrink-0 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-700">Needs price</span>
+              )}
               <span className="flex shrink-0 items-center gap-1">
               <span
                 className={cn(
@@ -632,6 +754,14 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
             <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
               {sizeSummary(sizes)} · {money(product.price)}
               {canViewFinancials && <> · Cost {money(product.cost)}</>}
+              {canViewFinancials && Number(product.price) > 0 && (
+                <>
+                  {" · "}
+                  <span className={cn("font-semibold", profitOf(product) < 0 ? "text-red-600" : "text-emerald-600")}>
+                    {profitOf(product) < 0 ? "−" : "+"}{money(Math.abs(profitOf(product)))} profit
+                  </span>
+                </>
+              )}
             </span>
           </span>
           <ChevronDown
@@ -642,6 +772,13 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
 
       {open && (
       <>
+      <ColorwayPricing
+        product={product}
+        label={label}
+        canViewFinancials={canViewFinancials}
+        onChanged={onChanged}
+        onNotice={onNotice}
+      />
       <ul className="divide-y divide-border border-t border-border">
         {sizes.length === 0 ? (
           <li className="px-3 py-2 text-xs text-muted-foreground">No sizes yet.</li>
@@ -662,21 +799,32 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
                 </div>
                 <div className="mt-1.5 flex flex-wrap items-center gap-2">
                   <StockStepper variant={v} />
-                  {(Number(v.quantity) || 0) > 0 && (
+                  <div className="ml-auto flex items-center gap-1.5">
+                    {(Number(v.quantity) || 0) > 0 && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          run(async () => {
+                            await setVariantQuantities({ data: { items: [{ variant_id: v.id, quantity: 0 }] } });
+                          }, "Could not zero out that size.")
+                        }
+                        aria-label={"Zero out size " + v.size}
+                        className="h-9 rounded-lg px-2 text-[11px] font-semibold text-muted-foreground disabled:opacity-40"
+                      >
+                        Zero
+                      </button>
+                    )}
                     <button
                       type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        run(async () => {
-                          await setVariantQuantities({ data: { items: [{ variant_id: v.id, quantity: 0 }] } });
-                        }, "Could not zero out that size.")
-                      }
-                      aria-label={"Zero out size " + v.size}
-                      className="ml-auto h-8 rounded-lg px-2 text-[11px] font-semibold text-muted-foreground disabled:opacity-40"
+                      disabled={left <= 0}
+                      onClick={() => onSell?.(v)}
+                      aria-label={"Sold 1 of size " + v.size + " " + label}
+                      className="inline-flex h-9 items-center rounded-lg border border-primary/30 bg-primary/5 px-2.5 text-[11px] font-bold text-primary disabled:opacity-40"
                     >
-                      Zero
+                      Sold 1
                     </button>
-                  )}
+                  </div>
                 </div>
               </li>
             );
@@ -687,6 +835,9 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
       <div className="flex flex-wrap items-center gap-2 border-t border-border px-3 py-2">
         <button type="button" onClick={() => setAddingSize((v) => !v)} className={smallBtn}>
           <Plus className="h-3 w-3" /> Add size
+        </button>
+        <button type="button" onClick={() => onDuplicate?.()} className={smallBtn} aria-label={"Duplicate color " + label}>
+          <Copy className="h-3 w-3" /> Duplicate
         </button>
         {onHand > 0 && (
           <button type="button" onClick={() => setZeroAsk(true)} disabled={busy} className={smallBtn}>
@@ -753,6 +904,140 @@ function ColorwayCard({ colorway, open, onToggleOpen, selecting, checked, onTogg
         busy={busy}
         onConfirm={removeEmpty}
       />
+    </div>
+  );
+}
+
+function profitOf(product) {
+  return round2((Number(product.price) || 0) - (Number(product.cost) || 0));
+}
+
+// Price / Cost / Profit for ONE colorway, shown at the top of the expanded
+// color. Cost and Profit only exist for people with financial access.
+function ColorwayPricing({ product, label, canViewFinancials, onChanged, onNotice }) {
+  const savedPrice = moneyStr(Number(product.price) || 0);
+  const savedCost = moneyStr(Number(product.cost) || 0);
+  const fresh = () => ({
+    price: savedPrice,
+    cost: savedCost,
+    profit: profitStr(savedPrice, savedCost),
+    anchor: null,
+    hint: "",
+  });
+  const [st, setSt] = useState(fresh);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  // Follow the stored values when they change elsewhere (bulk edit, refresh),
+  // unless the user is in the middle of typing here.
+  const dirty =
+    numOrNull(st.price) !== Number(savedPrice) || (canViewFinancials && numOrNull(st.cost) !== Number(savedCost));
+  const lastSeen = useRef(savedPrice + "|" + savedCost);
+  useEffect(() => {
+    const key = savedPrice + "|" + savedCost;
+    if (key !== lastSeen.current) {
+      lastSeen.current = key;
+      if (!dirty) setSt(fresh());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedPrice, savedCost]);
+
+  const change = (field) => (e) => {
+    const raw = e.target.value;
+    setSaved(false);
+    setError("");
+    setSt((cur) => (canViewFinancials ? pricingStep(cur, field, raw) : { ...cur, price: cleanMoney(raw) }));
+  };
+
+  const save = async () => {
+    const price = numOrNull(st.price);
+    const cost = numOrNull(st.cost);
+    if (price === null || price < 0) return setError("Enter a price of 0 or more.");
+    if (canViewFinancials && cost !== null && cost < 0) return setError("Cost can't be below $0.");
+    setBusy(true);
+    setError("");
+    try {
+      const data = { product_id: product.id, price: round2(price) };
+      if (canViewFinancials && cost !== null) data.cost = round2(cost);
+      await updateColorwayPricing({ data });
+      setSt((cur) => ({ ...cur, anchor: null, hint: "" }));
+      setSaved(true);
+      onNotice(label + " pricing saved.");
+      await onChanged();
+    } catch (err) {
+      setError(friendlyError(err, "Could not save the pricing."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const profitNum = numOrNull(st.profit);
+
+  return (
+    <div data-pricing={label} className="border-t border-border bg-muted/30 px-3 py-2.5">
+      <div className={cn("grid items-end gap-1.5", canViewFinancials ? "grid-cols-3" : "grid-cols-[minmax(0,1fr)_auto]")}>
+        <label className="block min-w-0">
+          <span className="mb-1 block text-[11px] font-semibold">Price ($)</span>
+          <input
+            value={st.price}
+            onChange={change("price")}
+            inputMode="decimal"
+            aria-label={label + " price"}
+            className={priceInputClass}
+          />
+        </label>
+        {canViewFinancials && (
+          <label className="block min-w-0">
+            <span className="mb-1 block text-[11px] font-semibold">Cost ($)</span>
+            <input
+              value={st.cost}
+              onChange={change("cost")}
+              inputMode="decimal"
+              aria-label={label + " cost"}
+              className={priceInputClass}
+            />
+          </label>
+        )}
+        {canViewFinancials && (
+          <label className="block min-w-0">
+            <span className="mb-1 block text-[11px] font-semibold">Profit ($)</span>
+            <input
+              value={st.profit}
+              onChange={change("profit")}
+              inputMode="decimal"
+              aria-label={label + " profit"}
+              className={cn(priceInputClass, profitNum !== null && profitNum < 0 && "font-semibold text-red-600")}
+            />
+          </label>
+        )}
+        {!canViewFinancials && (
+          <button
+            type="button"
+            onClick={save}
+            disabled={busy || !dirty}
+            className="inline-flex h-10 items-center gap-1 rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+          >
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : saved && !dirty ? <Check className="h-3.5 w-3.5" /> : null}
+            {saved && !dirty ? "Saved" : "Save"}
+          </button>
+        )}
+      </div>
+      {canViewFinancials && (
+        <div className="mt-1.5 flex items-center gap-2">
+          <p className="min-w-0 flex-1 text-[11px] leading-tight text-muted-foreground">{st.hint}</p>
+          <button
+            type="button"
+            onClick={save}
+            disabled={busy || !dirty}
+            className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg bg-primary px-3.5 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+          >
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : saved && !dirty ? <Check className="h-3.5 w-3.5" /> : null}
+            {saved && !dirty ? "Saved" : "Save pricing"}
+          </button>
+        </div>
+      )}
+      {error && <p className="mt-1.5 text-xs font-medium text-red-600">{error}</p>}
     </div>
   );
 }

@@ -14,6 +14,7 @@ import { readUi, writeUi } from "@/lib/uiState";
 import { cn } from "@/lib/utils";
 import { useAccess } from "@/lib/access";
 import { isOpenHold } from "@/lib/holds";
+import { money } from "@/lib/format";
 import { friendlyError, markStale } from "@/lib/sync";
 import { deleteProductsBulk } from "@/lib/server-fns";
 import { useQueryClient } from "@tanstack/react-query";
@@ -30,6 +31,9 @@ const SORTS = [
   { value: "stock", label: "Lowest stock" },
   { value: "price", label: "Price high to low" },
 ];
+
+// A colorway with no selling price yet ($0, blank or missing).
+export const needsPrice = (product) => !(Number(product?.price) > 0);
 
 const FILTER_KEY = "midmo.inv.filters";
 const savedFilters = () => readUi(FILTER_KEY, {});
@@ -97,6 +101,8 @@ function InventoryPage() {
       if (stock === "in" && row.state !== "in") return false;
       if (stock === "low" && row.state !== "low") return false;
       if (stock === "out" && row.outSizes === 0) return false;
+      // "Missing price": colorways imported or saved at $0 / no price.
+      if (stock === "noprice" && !needsPrice(row.product)) return false;
       return true;
     });
     if (sort === "name") list = [...list].sort((a, b) => a.product.name.localeCompare(b.product.name));
@@ -126,6 +132,26 @@ function InventoryPage() {
     [rows],
   );
 
+  // Owner-only stock value over the units that are available right now.
+  const stockValue = useMemo(() => {
+    let retail = 0;
+    let cost = 0;
+    let unpriced = 0;
+    for (const row of rows) {
+      const price = Number(row.product.price) || 0;
+      const unitCost = Number(row.product.cost) || 0;
+      for (const v of row.variants) {
+        const avail = availableOf(v);
+        if (avail <= 0) continue;
+        retail += avail * price;
+        cost += avail * unitCost;
+        if (!(price > 0)) unpriced += avail;
+      }
+    }
+    return { retail, cost, profit: retail - cost, unpriced };
+  }, [rows]);
+  const showStockValue = Boolean(profile.canViewFinancials) && !isLoading && rows.length > 0;
+
   const subtitle = isLoading
     ? "Loading…"
     : [
@@ -138,7 +164,9 @@ function InventoryPage() {
       ].join(" · ");
 
   const exportCsv = () => {
-    const header = ["Product", "Brand", "Category", "Color", "Size", "SKU", "Quantity", "Reserved", "Cost", "Selling price", "Availability"];
+    const withCost = Boolean(profile.canViewFinancials);
+    const header = ["Product", "Brand", "Category", "Color", "Size", "SKU", "Quantity", "Reserved", ...(withCost ? ["Cost"] : []), "Selling price", "Availability"];
+    const costCell = (p) => (withCost ? [Number(p.cost) || 0] : []);
     const body = rows.flatMap((row) =>
       row.variants.length > 0
         ? row.variants.map((v) => [
@@ -150,11 +178,11 @@ function InventoryPage() {
             v.sku || row.product.sku || "",
             Number(v.quantity) || 0,
             Number(v.reserved) || 0,
-            Number(row.product.cost) || 0,
+            ...costCell(row.product),
             Number(row.product.price) || 0,
             row.product.availability || "",
           ])
-        : [[row.product.name, row.product.brand, row.product.category, row.product.color || "", "", row.product.sku || "", 0, 0, row.product.cost || 0, row.product.price || 0, row.product.availability || ""]],
+        : [[row.product.name, row.product.brand, row.product.category, row.product.color || "", "", row.product.sku || "", 0, 0, ...costCell(row.product), row.product.price || 0, row.product.availability || ""]],
     );
     downloadCsv(`midmo-inventory-${new Date().toISOString().slice(0, 10)}.csv`, [header, ...body]);
   };
@@ -174,11 +202,14 @@ function InventoryPage() {
   // shown style can still hold in-stock colors. Selecting from that view only
   // ever picks colorways that are really out of stock (nothing available).
   const outOnly = stock === "out";
+  const priceOnly = stock === "noprice";
   const outIds = new Set(filtered.filter((r) => r.available <= 0).map((r) => r.product.id));
-  const selectableIds = (g) => {
-    const ids = groupProductIds(g);
-    return outOnly ? ids.filter((id) => outIds.has(id)) : ids;
-  };
+  const unpricedIds = new Set(filtered.filter((r) => needsPrice(r.product)).map((r) => r.product.id));
+  // Views that list a style because only some of its colors match: selecting
+  // only ever picks the colorways that really match that view.
+  const limitIds = outOnly ? outIds : priceOnly ? unpricedIds : null;
+  const limitTo = (ids) => (limitIds ? ids.filter((id) => limitIds.has(id)) : ids);
+  const selectableIds = (g) => limitTo(groupProductIds(g));
   const shownIds = groups.flatMap(selectableIds);
   const allShownSelected = shownIds.length > 0 && shownIds.every((id) => selected.has(id));
   const selectedStyles = groups.filter((g) => {
@@ -241,6 +272,20 @@ function InventoryPage() {
         }
       />
 
+      {showStockValue && (
+        <p className="-mt-2 mb-3 break-words text-[11px] leading-relaxed text-muted-foreground" data-testid="stock-value">
+          Stock value: <span className="whitespace-nowrap"><span className="font-semibold text-foreground">{money(stockValue.retail)}</span> retail</span> ·{" "}
+          <span className="whitespace-nowrap"><span className="font-semibold text-foreground">{money(stockValue.cost)}</span> cost</span> ·{" "}
+          <span className="whitespace-nowrap">
+            <span className={cn("font-semibold", stockValue.profit < 0 ? "text-red-600" : "text-emerald-700")}>
+              {money(stockValue.profit)}
+            </span>{" "}
+            est. profit
+          </span>
+          {stockValue.unpriced > 0 && <span className="whitespace-nowrap"> · {stockValue.unpriced} unpriced</span>}
+        </p>
+      )}
+
       <Link
         to="/restock"
         className="mb-3 flex items-center gap-2.5 rounded-2xl border border-primary/25 bg-primary/5 px-3.5 py-3 text-sm font-semibold text-primary"
@@ -281,12 +326,13 @@ function InventoryPage() {
         />
       </div>
 
-      <div className="no-scrollbar mt-3 flex gap-2 overflow-x-auto pb-1">
+      <div className="no-scrollbar mt-3 flex flex-wrap gap-2 pb-1">
         <FilterChip active={!stock} onClick={() => setStock("")}>All</FilterChip>
         <FilterChip active={stock === "in"} onClick={() => setStock("in")}>In stock</FilterChip>
         <FilterChip active={stock === "low"} onClick={() => setStock("low")}>Low stock</FilterChip>
         <FilterChip active={stock === "out"} onClick={() => setStock("out")}>Out of stock</FilterChip>
         <FilterChip active={stock === "restock"} onClick={() => setStock("restock")}>Running low</FilterChip>
+        <FilterChip active={stock === "noprice"} onClick={() => setStock("noprice")}>Missing price</FilterChip>
       </div>
 
       <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -315,7 +361,7 @@ function InventoryPage() {
           {[0, 1, 2, 3].map((i) => <div key={i} className="h-20 animate-pulse rounded-2xl bg-white" />)}
         </div>
       ) : stock === "restock" ? (
-        <RestockNeedsList />
+        <RestockNeedsList term={term} brand={brand} category={category} size={size} products={data?.products ?? []} />
       ) : filtered.length === 0 ? (
         <div className="mt-6">
           <EmptyState
@@ -340,8 +386,8 @@ function InventoryPage() {
               meetups={meetups}
               selectMode={selectMode}
               selectedIds={selected}
-              onToggleStyle={(ids) => toggleIds(outOnly ? ids.filter((id) => outIds.has(id)) : ids)}
-              outOnly={outOnly}
+              onToggleStyle={(ids) => toggleIds(limitTo(ids))}
+              limitIds={limitIds}
               onToggleColorway={toggleIds}
             />
           ))}

@@ -46,8 +46,9 @@ export default function InventoryGroupCard({
   selectedIds,
   onToggleStyle,
   onToggleColorway,
-  outOnly = false,
+  limitIds = null,
 }) {
+  const needsPrice = (product) => !(Number(product?.price) > 0);
   const [open, setOpen] = useState(() => readUi("midmo.group." + group.key, false));
   const [openColor, setOpenColor] = useState(() => readUi("midmo.color." + group.key, ""));
 
@@ -75,15 +76,16 @@ export default function InventoryGroupCard({
   const pickedCount = selectMode && selectedIds ? styleIds.filter((id) => selectedIds.has(id)).length : 0;
   // In the Out of stock view only the sold-out colorways can be picked, so the
   // style counts as fully selected once all of those are.
-  const pickableIds = outOnly
-    ? styleIds.filter((id) => group.colors.some((c) => c.available <= 0 && groupProductIds({ colors: [c] }).includes(id)))
-    : styleIds;
+  // In the Out of stock / Missing price views only the matching colorways can
+  // be picked, so the style counts as fully selected once all of those are.
+  const pickableIds = limitIds ? styleIds.filter((id) => limitIds.has(id)) : styleIds;
   const pickablePicked = selectedIds ? pickableIds.filter((id) => selectedIds.has(id)).length : 0;
   const styleChecked = selectMode && pickableIds.length > 0 && pickablePicked === pickableIds.length;
   const stylePartial = pickedCount > 0 && !styleChecked;
   const colorCount = group.colors.length;
   // While selecting, the colors are always shown so single colorways can be picked.
   const showColors = open || selectMode;
+  const unpricedColors = group.colors.filter((c) => needsPrice(c.product)).length;
 
   const summary = (
     <>
@@ -101,6 +103,11 @@ export default function InventoryGroupCard({
         <p className="truncate text-xs text-muted-foreground">
           {[group.brand, group.category].filter(Boolean).join(" · ")}
         </p>
+        {unpricedColors > 0 && (
+          <span className="mt-1 inline-block rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-700">
+            {unpricedColors === 1 ? "Needs price" : unpricedColors + " need price"}
+          </span>
+        )}
         <p className="mt-1 text-xs text-muted-foreground">
           {group.colors.length} color{group.colors.length === 1 ? "" : "s"} ·{" "}
           <span className={cn("font-semibold", group.available <= 0 ? "text-red-600" : "text-foreground")}>
@@ -191,7 +198,10 @@ export default function InventoryGroupCard({
                       className="flex w-full cursor-pointer items-center gap-3 px-4 py-2.5 text-left"
                     >
                       <SelectBox checked={colorChecked} label={"Select colorway " + color.label} onChange={() => onToggleColorway?.(colorIds)} />
-                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{color.label}</span>
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span className="truncate text-sm font-medium">{color.label}</span>
+                        {needsPrice(color.product) && <NeedsPriceBadge />}
+                      </span>
                       <span className="shrink-0 text-xs text-muted-foreground">
                         {color.available <= 0 ? <span className="font-semibold text-red-600">Out of stock</span> : color.available + " available"}
                       </span>
@@ -205,6 +215,7 @@ export default function InventoryGroupCard({
                     <span className="flex min-w-0 items-center gap-2">
                       <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", color.available <= 0 ? "bg-red-500" : "bg-primary/60")} />
                       <span className="truncate text-sm font-medium">{color.label}</span>
+                      {needsPrice(color.product) && <NeedsPriceBadge />}
                     </span>
                     <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
                       {color.available <= 0 ? (
@@ -273,5 +284,11 @@ export default function InventoryGroupCard({
         </div>
       )}
     </div>
+  );
+}
+
+export function NeedsPriceBadge() {
+  return (
+    <span className="shrink-0 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-700">Needs price</span>
   );
 }

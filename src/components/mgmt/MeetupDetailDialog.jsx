@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import ConfirmDialog from "@/components/mgmt/ConfirmDialog";
+import CopyMeetupButton from "@/components/mgmt/CopyMeetupButton";
 import StatusPill from "@/components/shared/StatusPill";
 import { formatDayLabel, formatTime, money } from "@/lib/format";
 import { deleteMeetup, updateMeetupStatus } from "@/lib/server-fns";
@@ -138,6 +139,8 @@ export default function MeetupDetailDialog({ meetup, onOpenChange, onEdit, onCha
             Record sale{total > 0 ? ` · ${money(total)}` : ""}
           </button>
         )}
+        <CopyMeetupButton meetup={meetup} full />
+
         {hasSale && (
           <p className="rounded-xl bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800">
             This meetup is already in Sales. Reverse that sale first if something changed.
