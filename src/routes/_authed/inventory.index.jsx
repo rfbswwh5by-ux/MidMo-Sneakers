@@ -7,7 +7,7 @@ import EmptyState from "@/components/mgmt/EmptyState";
 import ImportDialog from "@/components/mgmt/ImportDialog";
 import InventoryGroupCard, { groupProductIds } from "@/components/mgmt/InventoryGroupCard";
 import ConfirmDialog from "@/components/mgmt/ConfirmDialog";
-import RestockNeedsList from "@/components/mgmt/RestockNeedsList";
+import RestockNeedsList, { RestockCopyBar, allLowOutRows, restockFilterLabel } from "@/components/mgmt/RestockNeedsList";
 import { availableOf, downloadCsv, fetchInventory, productStock, variantsFor } from "@/lib/db";
 import { buildGroups } from "@/lib/inventoryGroups";
 import { readUi, writeUi } from "@/lib/uiState";
@@ -122,6 +122,22 @@ function InventoryPage() {
   // Every style in the catalog, so the header count never depends on the filters.
   const allGroups = useMemo(() => buildGroups(rows), [rows]);
   const narrowed = filtered.length !== rows.length;
+
+  // Low stock / Out of stock tabs: the sizes to restock among the colorways
+  // currently shown (so Search, Brand, Category and Size filters all apply).
+  const tabRestockRows = useMemo(() => {
+    if (stock !== "low" && stock !== "out") return [];
+    const shown = new Set(filtered.map((r) => r.product.id));
+    const defaultThreshold = Number(data?.settings?.low_stock_threshold) || 1;
+    let list = allLowOutRows(data?.products ?? [], data?.variants ?? [], defaultThreshold).filter((row) =>
+      shown.has(row.product_id),
+    );
+    // "Out of stock" lists colorways that have a sold-out size: copy only those OUT sizes.
+    if (stock === "out") list = list.filter((row) => row.available <= 0);
+    if (size) list = list.filter((row) => String(row.size) === size);
+    return list;
+  }, [stock, filtered, data, size]);
+  const restockTab = stock === "low" || stock === "out";
 
   const totals = useMemo(
     () => ({
@@ -361,7 +377,15 @@ function InventoryPage() {
           {[0, 1, 2, 3].map((i) => <div key={i} className="h-20 animate-pulse rounded-2xl bg-white" />)}
         </div>
       ) : stock === "restock" ? (
-        <RestockNeedsList term={term} brand={brand} category={category} size={size} products={data?.products ?? []} />
+        <RestockNeedsList
+          term={term}
+          brand={brand}
+          category={category}
+          size={size}
+          products={data?.products ?? []}
+          variants={data?.variants ?? []}
+          defaultThreshold={Number(data?.settings?.low_stock_threshold) || 1}
+        />
       ) : filtered.length === 0 ? (
         <div className="mt-6">
           <EmptyState
@@ -378,6 +402,20 @@ function InventoryPage() {
           />
         </div>
       ) : (
+        <>
+        {restockTab && (
+          <RestockCopyBar
+            rows={tabRestockRows}
+            filter={restockFilterLabel({ term, brand, category, size })}
+            outOnly={stock === "out"}
+            label={
+              tabRestockRows.length +
+              (stock === "out" ? " sold-out size" : " low / out size") +
+              (tabRestockRows.length === 1 ? "" : "s") +
+              " shown"
+            }
+          />
+        )}
         <div className={selectMode ? "mt-4 space-y-2 pb-32" : "mt-4 space-y-2"}>
           {groups.map((group) => (
             <InventoryGroupCard
@@ -392,6 +430,7 @@ function InventoryPage() {
             />
           ))}
         </div>
+        </>
       )}
 
       {selectMode && (

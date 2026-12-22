@@ -1,46 +1,266 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Check, Copy, EyeOff, PackageCheck } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, PackageCheck } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import RestockNeedRow from "@/components/mgmt/RestockNeedRow";
 import { getRestockNeeds, setRestockFlag } from "@/lib/server-fns";
+import { availableOf } from "@/lib/db";
 import { friendlyError, markStale } from "@/lib/sync";
+import { cn } from "@/lib/utils";
 
-// Sizes that actually sell but are down to nothing, judged on the last 30 days.
-// Plain-text restock list grouped Style -> Color -> Sizes, ready to paste to a supplier.
-export function restockListText(rows) {
-  const styles = new Map();
-  for (const row of rows) {
-    const styleKey = String(row.product_name || "").trim().toLowerCase() + "|" + String(row.brand || "").trim().toLowerCase();
-    if (!styles.has(styleKey)) styles.set(styleKey, { name: row.product_name || "Item", colors: new Map() });
-    const style = styles.get(styleKey);
-    const colorLabel = String(row.color || "Default").trim() || "Default";
+// ---------------------------------------------------------------------------
+// Supplier-ready restock text. Shared by Running low, Low stock and Out of stock.
+// Grouped Brand -> Style -> Color -> Sizes. Never includes cost, profit, SKUs or IDs.
+// ---------------------------------------------------------------------------
+
+const CLOTHING_ORDER = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "2XL", "3XL", "4XL", "5XL", "6XL"];
+const CLOTHING_ALIASES = { XXXL: "3XL", XXXXL: "4XL", "2X": "2XL", "3X": "3XL", "4X": "4XL" };
+
+const byName = (a, b) => String(a).localeCompare(String(b), "en", { sensitivity: "base", numeric: true });
+
+// Clothing sizes in wearing order, then numeric shoe sizes (4, 4.5 ... 15, also
+// "7M" / "6Y"), then anything else alphabetically.
+export function compareSizes(a, b) {
+  const rank = (value) => {
+    const raw = String(value ?? "").trim();
+    let key = raw.toUpperCase().replace(/\s+/g, "");
+    key = CLOTHING_ALIASES[key] || key;
+    const clothing = CLOTHING_ORDER.indexOf(key);
+    if (clothing >= 0) return { group: 0, num: clothing, raw };
+    const shoe = key.match(/^(\d+(?:\.\d+)?)[A-Z]{0,2}$/);
+    if (shoe) return { group: 1, num: parseFloat(shoe[1]), raw };
+    return { group: 2, num: 0, raw };
+  };
+  const ra = rank(a);
+  const rb = rank(b);
+  return ra.group - rb.group || ra.num - rb.num || byName(ra.raw, rb.raw);
+}
+
+// "Mon, Dec 21" in Central time.
+export function restockDateLabel(date = new Date()) {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Chicago",
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  }).format(date);
+}
+
+// Short "Filter: ..." description so Zeth / the supplier knows which slice this is.
+export function restockFilterLabel({ term = "", brand = "", category = "", size = "" } = {}) {
+  const parts = [];
+  if (brand) parts.push(brand);
+  if (category) parts.push(category);
+  if (size) parts.push("Size " + size);
+  if (term && term.trim()) parts.push('"' + term.trim() + '"');
+  return parts.join(" · ");
+}
+
+const isBlankColor = (color) => {
+  const c = String(color ?? "").trim().toLowerCase();
+  return c === "" || c === "default";
+};
+
+// Preview only: keep "XL (OUT)" / "1 left)" together so lines never break inside a size.
+const previewText = (text) => String(text).replace(/ (\((?:OUT|\d+ left)\))/g, "\u00a0$1");
+
+const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+
+export function restockListText(rows, options = {}) {
+  const { outOnly = false, filter = "", date = new Date() } = options;
+  const list = (rows ?? []).filter((row) => !outOnly || Number(row.available) <= 0);
+
+  // brand -> style -> color
+  const brands = new Map();
+  const styleKeys = new Set();
+  for (const row of list) {
+    const brand = String(row.brand ?? "").trim();
+    const brandKey = brand.toLowerCase();
+    if (!brands.has(brandKey)) brands.set(brandKey, { label: brand, styles: new Map() });
+    const brandEntry = brands.get(brandKey);
+    const styleName = String(row.product_name ?? "").trim() || "Item";
+    const styleKey = styleName.toLowerCase();
+    styleKeys.add(brandKey + "|" + styleKey);
+    if (!brandEntry.styles.has(styleKey)) brandEntry.styles.set(styleKey, { name: styleName, colors: new Map() });
+    const style = brandEntry.styles.get(styleKey);
+    const colorLabel = String(row.color ?? "").trim();
     const colorKey = colorLabel.toLowerCase();
     if (!style.colors.has(colorKey)) style.colors.set(colorKey, { label: colorLabel, sizes: [] });
     style.colors.get(colorKey).sizes.push(row);
   }
-  const lines = ["MidMo Sneakers — Restock List"];
-  for (const style of [...styles.values()].sort((a, b) => a.name.localeCompare(b.name))) {
-    lines.push(style.name);
-    for (const color of [...style.colors.values()].sort((a, b) => a.label.localeCompare(b.label))) {
-      const sizes = [...color.sizes]
-        .sort((a, b) => (parseFloat(a.size) || 0) - (parseFloat(b.size) || 0) || String(a.size).localeCompare(String(b.size)))
-        .map((r) => r.size + " (" + (r.available <= 0 ? "0" : r.available + " left") + ")");
-      lines.push("- " + color.label + ": " + sizes.join(", "));
+
+  const lines = [
+    "MidMo Sneakers — Restock Order",
+    restockDateLabel(date) + " · " + plural(list.length, "size") + " · " + plural(styleKeys.size, "style") + (outOnly ? " · OUT only" : ""),
+  ];
+  if (filter) lines.push("Filter: " + filter);
+
+  if (list.length === 0) {
+    lines.push("", "Nothing to restock.");
+    return lines.join("\n");
+  }
+
+  const brandList = [...brands.values()].sort((a, b) => {
+    if (!a.label) return 1;
+    if (!b.label) return -1;
+    return byName(a.label, b.label);
+  });
+
+  for (const brand of brandList) {
+    lines.push("", (brand.label || "Other").toUpperCase());
+    const styles = [...brand.styles.values()].sort((a, b) => byName(a.name, b.name));
+    for (const style of styles) {
+      lines.push(style.name);
+      const colors = [...style.colors.values()].sort((a, b) => byName(a.label, b.label));
+      // A style with just one unnamed / "Default" color doesn't need the color label.
+      const hideColor = colors.length === 1 && isBlankColor(colors[0].label);
+      for (const color of colors) {
+        const sizes = [...color.sizes]
+          .sort((a, b) => compareSizes(a.size, b.size))
+          .map((r) => {
+            const left = Number(r.available) || 0;
+            return String(r.size ?? "").trim() + " (" + (left <= 0 ? "OUT" : left + " left") + ")";
+          });
+        const label = hideColor ? "" : (color.label || "Default") + ": ";
+        lines.push("  • " + label + sizes.join(", "));
+      }
     }
   }
   return lines.join("\n");
 }
 
-export default function RestockNeedsList({ term = "", brand = "", category = "", size = "", products = [] }) {
+// Every size across inventory that is low or out (available <= its product's
+// low-stock threshold), built from the inventory data already on the page.
+export function allLowOutRows(products = [], variants = [], defaultThreshold = 1) {
+  const productById = new Map(products.map((p) => [p.id, p]));
+  const fallback = Number(defaultThreshold) || 1;
+  const rows = [];
+  for (const variant of variants) {
+    const product = productById.get(variant.product_id);
+    if (!product) continue;
+    const available = availableOf(variant);
+    const threshold = Number(product.low_stock_threshold) || fallback;
+    if (available > threshold) continue;
+    rows.push({
+      variant_id: variant.id,
+      product_id: product.id,
+      product_name: product.name,
+      brand: product.brand || "",
+      category: product.category || "",
+      color: variant.color || product.color || "",
+      size: String(variant.size ?? ""),
+      available,
+      onHand: Number(variant.quantity) || 0,
+      reserved: Number(variant.reserved) || 0,
+      sold30: 0,
+    });
+  }
+  return rows.sort(
+    (a, b) =>
+      byName(a.brand, b.brand) ||
+      byName(a.product_name, b.product_name) ||
+      byName(a.color, b.color) ||
+      compareSizes(a.size, b.size),
+  );
+}
+
+// Copy + Out only + Preview controls, reused on every restock view.
+export function RestockCopyControls({ rows, filter = "", allowOutOnly = true, outOnly: forcedOutOnly = false, className }) {
+  const [copied, setCopied] = useState(false);
+  const [outOnlyState, setOutOnly] = useState(false);
+  const [preview, setPreview] = useState(false);
+  const outOnly = allowOutOnly ? outOnlyState : forcedOutOnly;
+  const chosen = useMemo(() => (outOnly ? rows.filter((r) => Number(r.available) <= 0) : rows), [rows, outOnly]);
+  const text = useMemo(() => restockListText(rows, { outOnly, filter }), [rows, outOnly, filter]);
+
+  const copy = async () => {
+    const ok = await copyText(text);
+    if (!ok) return toast.error("Couldn't copy. Try again.");
+    setCopied(true);
+    toast.success("Copied " + chosen.length + " size" + (chosen.length === 1 ? "" : "s") + " to clipboard");
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className={cn("min-w-0", className)} data-testid="restock-copy">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          onClick={copy}
+          disabled={chosen.length === 0}
+          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full border border-border bg-white px-3 text-[11px] font-semibold disabled:opacity-40"
+        >
+          {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+          {copied ? "Copied" : "Copy restock list"}
+        </button>
+        {allowOutOnly && (
+          <button
+            type="button"
+            onClick={() => setOutOnly((v) => !v)}
+            aria-pressed={outOnly}
+            className={cn(
+              "inline-flex h-9 shrink-0 items-center rounded-full border px-3 text-[11px] font-semibold transition",
+              outOnly ? "border-primary bg-primary text-primary-foreground" : "border-border bg-white text-muted-foreground",
+            )}
+          >
+            Out only
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setPreview((v) => !v)}
+          aria-expanded={preview}
+          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-semibold text-muted-foreground underline-offset-2 hover:underline"
+        >
+          <Eye className="h-3 w-3" /> {preview ? "Hide preview" : "Preview"}
+        </button>
+      </div>
+      {preview && (
+        <pre
+          data-testid="restock-preview"
+          className="mt-2 max-h-80 w-full overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-muted/40 p-3 text-left font-mono text-[11px] leading-relaxed text-foreground"
+        >
+          {previewText(text)}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+// Compact bar shown above the list on the Low stock / Out of stock tabs.
+export function RestockCopyBar({ rows, filter = "", outOnly = false, label }) {
+  return (
+    <div className="mt-4 flex flex-wrap items-start justify-between gap-2 rounded-2xl border border-border bg-white px-3.5 py-2.5">
+      <p className="min-w-0 flex-1 basis-32 pt-2 text-[11px] font-semibold text-muted-foreground">
+        {label || plural(rows.length, "size") + " to restock"}
+      </p>
+      <RestockCopyControls rows={rows} filter={filter} allowOutOnly={false} outOnly={outOnly} className="shrink-0" />
+    </div>
+  );
+}
+
+const MODES = [
+  { value: "recent", label: "Sold recently (30d)" },
+  { value: "all", label: "All low / out" },
+];
+
+export default function RestockNeedsList({
+  term = "",
+  brand = "",
+  category = "",
+  size = "",
+  products = [],
+  variants = [],
+  defaultThreshold = 1,
+}) {
   const queryClient = useQueryClient();
   const { data, isLoading } = useQuery({ queryKey: ["restock-needs"], queryFn: () => getRestockNeeds() });
   // The Inventory search and Brand / Category / Size filters narrow this list too.
   const categoryOf = new Map(products.map((p) => [p.id, p.category || ""]));
   const words = term.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (row) => {
-    const cat = categoryOf.get(row.product_id) || "";
+    const cat = row.category || categoryOf.get(row.product_id) || "";
     if (brand && row.brand !== brand) return false;
     if (category && cat !== category) return false;
     if (size && String(row.size) !== size) return false;
@@ -50,9 +270,19 @@ export default function RestockNeedsList({ term = "", brand = "", category = "",
     }
     return true;
   };
-  const rows = (data?.rows ?? []).filter(matches);
+
+  const recentTotal = (data?.rows ?? []).length + (data?.hidden ?? []).length;
+  // Until someone taps a mode: Sold recently when it has items, otherwise all low / out.
+  const [modeChoice, setModeChoice] = useState(null);
+  const autoAll = !isLoading && recentTotal === 0;
+  const mode = modeChoice ?? (autoAll ? "all" : "recent");
+
+  const allRows = useMemo(() => allLowOutRows(products, variants, defaultThreshold), [products, variants, defaultThreshold]);
+  const recentRows = (data?.rows ?? []).filter(matches);
   const hidden = (data?.hidden ?? []).filter(matches);
-  const [copied, setCopied] = useState(false);
+  const rows = mode === "all" ? allRows.filter(matches) : recentRows;
+  const filter = restockFilterLabel({ term, brand, category, size });
+
   const [showHidden, setShowHidden] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -94,14 +324,6 @@ export default function RestockNeedsList({ term = "", brand = "", category = "",
         : current,
     );
 
-  const copyList = async () => {
-    const ok = await copyText(restockListText(rows));
-    if (!ok) return toast.error("Couldn't copy. Try again.");
-    setCopied(true);
-    toast.success("Copied " + rows.length + " size" + (rows.length === 1 ? "" : "s") + " to clipboard");
-    setTimeout(() => setCopied(false), 1800);
-  };
-
   if (isLoading) {
     return (
       <div className="mt-4 space-y-2">
@@ -112,66 +334,84 @@ export default function RestockNeedsList({ term = "", brand = "", category = "",
     );
   }
 
-  const totalAll = (data?.rows ?? []).length + (data?.hidden ?? []).length;
-  if (totalAll === 0) {
-    return (
-      <div className="mt-4 rounded-2xl border border-border bg-white px-4 py-10 text-center">
-        <PackageCheck className="mx-auto h-6 w-6 text-muted-foreground/50" />
-        <p className="mt-2 text-sm font-semibold">Nothing needs restocking.</p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          No size that sold in the last 30 days is low or out of stock.
-        </p>
-      </div>
-    );
-  }
-
   return (
-    <div className="mt-4 overflow-hidden rounded-2xl border border-border bg-white">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-        <p className="min-w-0 flex-1 basis-40 text-[11px] font-semibold text-muted-foreground">
-          Sizes that sold in the last 30 days and are now low or gone, fastest first.
-        </p>
-        <div className="flex shrink-0 items-center gap-1.5">
-        <button
-          type="button"
-          onClick={copyList}
-          disabled={rows.length === 0}
-          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full border border-border bg-white px-3 text-[11px] font-semibold disabled:opacity-40"
-        >
-          {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-          {copied ? "Copied" : "Copy restock list"}
-        </button>
-        {hidden.length > 0 && (
+    <div className="mt-4 overflow-hidden rounded-2xl border border-border bg-white" data-testid="restock-needs" data-mode={mode}>
+      <div className="flex gap-1.5 border-b border-border px-3 py-2.5" role="tablist" aria-label="Restock list source">
+        {MODES.map((m) => (
           <button
+            key={m.value}
             type="button"
-            onClick={() => setShowHidden((value) => !value)}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-border px-2.5 text-[11px] font-semibold text-muted-foreground transition hover:text-foreground"
+            role="tab"
+            aria-selected={mode === m.value}
+            onClick={() => setModeChoice(m.value)}
+            className={cn(
+              "inline-flex h-8 min-w-0 flex-1 items-center justify-center rounded-full border px-2 text-[11px] font-semibold transition sm:flex-none sm:px-3.5",
+              mode === m.value ? "border-primary bg-primary text-primary-foreground" : "border-border bg-white text-muted-foreground",
+            )}
           >
-            <EyeOff className="h-3 w-3" /> Hidden ({hidden.length})
+            {m.label}
           </button>
-        )}
+        ))}
+      </div>
+
+      {autoAll && mode === "all" && (
+        <p className="border-b border-border bg-amber-50 px-4 py-2 text-[11px] text-amber-800" data-testid="restock-fallback-note">
+          No sales in the last 30 days yet — showing all low and out-of-stock sizes.
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border px-4 py-2.5">
+        <p className="min-w-0 flex-1 basis-40 pt-2 text-[11px] font-semibold text-muted-foreground">
+          {mode === "all"
+            ? "Every size that is low or out of stock right now (" + plural(rows.length, "size") + ")."
+            : "Sizes that sold in the last 30 days and are now low or gone, fastest first."}
+        </p>
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          <RestockCopyControls rows={rows} filter={filter} />
+          {mode === "recent" && hidden.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowHidden((value) => !value)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-border px-2.5 text-[11px] font-semibold text-muted-foreground transition hover:text-foreground"
+            >
+              <EyeOff className="h-3 w-3" /> Hidden ({hidden.length})
+            </button>
+          )}
         </div>
       </div>
 
       {rows.length === 0 ? (
-        <p className="px-4 py-6 text-center text-sm text-muted-foreground">
-          Everything that's running low is marked not restocking.
-        </p>
+        <div className="px-4 py-8 text-center">
+          <PackageCheck className="mx-auto h-6 w-6 text-muted-foreground/50" />
+          <p className="mt-2 text-sm text-muted-foreground">
+            {mode === "all"
+              ? "No low or out-of-stock sizes match."
+              : recentTotal === 0
+                ? "No size that sold in the last 30 days is low or out of stock."
+                : recentRows.length === 0 && (data?.rows ?? []).length > 0
+                  ? "Nothing running low matches those filters."
+                  : "Everything that's running low is marked not restocking."}
+          </p>
+        </div>
       ) : (
         <ul className="divide-y divide-border">
-          {rows.map((row) => (
-            <RestockNeedRow
-              key={row.variant_id}
-              row={row}
-              busy={busy === row.variant_id}
-              onToggle={setFlag}
-              onRemoved={() => dropRow(row.variant_id)}
-            />
-          ))}
+          {rows.map((row) =>
+            mode === "recent" ? (
+              <RestockNeedRow
+                key={row.variant_id}
+                row={row}
+                busy={busy === row.variant_id}
+                onToggle={setFlag}
+                onRemoved={() => dropRow(row.variant_id)}
+              />
+            ) : (
+              <AllLowRow key={row.variant_id} row={row} />
+            ),
+          )}
         </ul>
       )}
 
-      {showHidden && hidden.length > 0 && (
+      {mode === "recent" && showHidden && hidden.length > 0 && (
         <div className="border-t border-border bg-muted/30">
           <p className="px-4 py-2 text-[11px] font-semibold text-muted-foreground">Not restocking</p>
           <ul className="divide-y divide-border">
@@ -191,5 +431,21 @@ export default function RestockNeedsList({ term = "", brand = "", category = "",
 
       {error && <p className="px-4 py-2 text-xs font-medium text-red-600">{error}</p>}
     </div>
+  );
+}
+
+function AllLowRow({ row }) {
+  return (
+    <li className="flex items-center gap-x-3 px-4 py-3">
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-semibold">{row.product_name}</p>
+        <p className="truncate text-xs text-muted-foreground">
+          {[row.brand, row.color, "Size " + row.size].filter(Boolean).join(" · ")}
+        </p>
+      </div>
+      <p className={cn("shrink-0 text-xs font-bold", row.available <= 0 ? "text-red-600" : "text-amber-600")}>
+        {row.available <= 0 ? "Sold out" : row.available + " left"}
+      </p>
+    </li>
   );
 }
