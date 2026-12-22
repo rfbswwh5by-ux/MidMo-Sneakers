@@ -70,8 +70,8 @@ export const getDashboard = createServerFn({ method: "GET" })
     const client = svc;
     const [settings, products, variants, sales, meetups] = await Promise.all([
       getSettings(client),
-      client.entities.Product.list({ limit: 2000 }),
-      client.entities.ProductVariant.list({ limit: 5000 }),
+      client.entities.Product.list({ limit: 5000 }),
+      client.entities.ProductVariant.list({ limit: 20000 }),
       client.entities.Sale.list({ sort: "-sale_date", limit: 1000 }),
       client.entities.Meetup.filter({ status: { $in: HOLDS_STOCK } }, { limit: 1000 }),
     ]);
@@ -930,6 +930,12 @@ export const receiveDelivery = createServerFn({ method: "POST" })
     return { added, items: updates.length };
   });
 
+// Colorway = product name + brand + color, compared case-insensitively.
+const norm = (value) => String(value ?? "").trim().toLowerCase();
+const colorwayKey = (name, brand, color) => `${norm(name)}||${norm(brand)}||${norm(color)}`;
+const byOldest = (a, b) =>
+  String(a.created_date || "").localeCompare(String(b.created_date || "")) || String(a.id).localeCompare(String(b.id));
+
 export const importInventory = createServerFn({ method: "POST" })
   .middleware([requireAccess])
   .validator(
@@ -959,38 +965,266 @@ export const importInventory = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     requireTeam(context.user);
     const client = svc;
-    let created = 0;
 
-    for (const row of data.rows) {
-      const product = await client.entities.Product.create({
-        name: row.name,
-        brand: row.brand,
-        category: row.category || "Sneakers",
-        model: row.model || "",
-        color: row.color || "",
-        condition: row.condition || "",
-        description: row.description || "",
-        sku: row.sku || "",
-        cost: row.cost ?? 0,
-        price: row.price,
-        visibility: row.visibility === "hidden" ? "hidden" : "public",
-        images: [],
-        availability: row.quantity > 0 ? "available" : "sold",
-      });
-      await client.entities.ProductVariant.create({
-        product_id: product.id,
-        size: String(row.size),
-        color: row.color || "",
-        sku: row.sku || "",
-        quantity: row.quantity,
-        sold: 0,
-      });
-      await recomputeProduct(client, product.id);
-      created += 1;
+    // Each CSV row is one size. Sizes of the same name + brand + color share
+    // one colorway, including colorways that earlier files already created.
+    const [existingProducts, existingVariants] = await Promise.all([
+      client.entities.Product.list({ sort: "created_date", limit: 5000 }),
+      client.entities.ProductVariant.list({ sort: "created_date", limit: 20000 }),
+    ]);
+    const productByKey = new Map();
+    for (const product of [...arr(existingProducts)].sort(byOldest)) {
+      const key = colorwayKey(product.name, product.brand, product.color);
+      if (!productByKey.has(key)) productByKey.set(key, product);
+    }
+    const sizesByProduct = new Map();
+    for (const variant of [...arr(existingVariants)].sort(byOldest)) {
+      if (!sizesByProduct.has(variant.product_id)) sizesByProduct.set(variant.product_id, new Map());
+      const sizes = sizesByProduct.get(variant.product_id);
+      const key = norm(variant.size);
+      if (!sizes.has(key)) sizes.set(key, variant);
     }
 
-    await logActivity(client, context.user, "Inventory imported", "Product", "", `${created} products imported`);
-    return { created };
+    let productsCreated = 0;
+    let variantsCreated = 0;
+    let updated = 0;
+    const touched = new Set();
+
+    for (const row of data.rows) {
+      const key = colorwayKey(row.name, row.brand, row.color);
+      let product = productByKey.get(key);
+      if (!product) {
+        product = await client.entities.Product.create({
+          name: row.name,
+          brand: row.brand,
+          category: row.category || "Sneakers",
+          model: row.model || "",
+          color: row.color || "",
+          condition: row.condition || "",
+          description: row.description || "",
+          sku: row.sku || "",
+          cost: row.cost ?? 0,
+          price: row.price,
+          visibility: row.visibility === "hidden" ? "hidden" : "public",
+          images: [],
+          availability: row.quantity > 0 ? "available" : "sold",
+        });
+        productByKey.set(key, product);
+        productsCreated += 1;
+      }
+
+      if (!sizesByProduct.has(product.id)) sizesByProduct.set(product.id, new Map());
+      const sizes = sizesByProduct.get(product.id);
+      const sizeKey = norm(row.size);
+      const existing = sizes.get(sizeKey);
+      if (existing) {
+        const patch = { quantity: row.quantity };
+        if (row.sku) patch.sku = row.sku;
+        if (row.quantity > 0) patch.ignore_low_stock = false;
+        const saved = await client.entities.ProductVariant.update(existing.id, patch);
+        sizes.set(sizeKey, saved);
+        updated += 1;
+      } else {
+        const saved = await client.entities.ProductVariant.create({
+          product_id: product.id,
+          size: String(row.size).trim(),
+          color: row.color || "",
+          sku: row.sku || "",
+          quantity: row.quantity,
+          sold: 0,
+        });
+        sizes.set(sizeKey, saved);
+        variantsCreated += 1;
+      }
+      touched.add(product.id);
+    }
+
+    const holds = await loadHolds(client);
+    for (const productId of touched) {
+      await recomputeProduct(client, productId, holds);
+    }
+
+    const created = data.rows.length;
+    await logActivity(
+      client,
+      context.user,
+      "Inventory imported",
+      "Product",
+      "",
+      `${created} rows imported · ${productsCreated} colorways added · ${variantsCreated} sizes added · ${updated} sizes updated`,
+    );
+    return { created, productsCreated, variantsCreated, updated };
+  });
+
+const isBlank = (value) =>
+  value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
+const MERGE_FIELDS = ["images", "description", "cost", "price", "model", "sku", "category", "condition"];
+
+// Owner-only clean-up for imports made before sizes were grouped: every size
+// row became its own colorway. Groups colorways by name + brand + color, keeps
+// one, moves its sizes onto it and removes the duplicates. Stock is never
+// added up: when the same size exists twice, the higher count is kept.
+export const mergeDuplicateColorways = createServerFn({ method: "POST" })
+  .middleware([requireAccess])
+  .handler(async ({ context }) => {
+    const profile = requireTeam(context.user);
+    if (!profile.isOwner) throw denied("Only the owner can merge duplicate colorways.");
+    const client = svc;
+    const [products, variants, sales, meetups, restocks] = await Promise.all([
+      client.entities.Product.list({ sort: "created_date", limit: 5000 }),
+      client.entities.ProductVariant.list({ sort: "created_date", limit: 20000 }),
+      client.entities.Sale.list({ limit: 20000 }),
+      client.entities.Meetup.list({ limit: 20000 }),
+      client.entities.Restock.list({ limit: 20000 }),
+    ]);
+    const productList = [...arr(products)].sort(byOldest);
+    const variantList = [...arr(variants)].sort(byOldest);
+    const saleList = arr(sales);
+    const meetupList = arr(meetups);
+    const restockList = arr(restocks);
+
+    const referencedProducts = new Set();
+    const referencedVariants = new Set();
+    for (const sale of saleList) {
+      if (sale.product_id) referencedProducts.add(sale.product_id);
+      if (sale.variant_id) referencedVariants.add(sale.variant_id);
+    }
+    for (const restock of restockList) {
+      if (restock.product_id) referencedProducts.add(restock.product_id);
+      if (restock.variant_id) referencedVariants.add(restock.variant_id);
+    }
+    for (const meetup of meetupList) {
+      for (const item of meetup.items ?? []) {
+        if (item.product_id) referencedProducts.add(item.product_id);
+        if (item.variant_id) referencedVariants.add(item.variant_id);
+      }
+    }
+
+    const variantsByProduct = new Map();
+    for (const variant of variantList) {
+      if (!variantsByProduct.has(variant.product_id)) variantsByProduct.set(variant.product_id, []);
+      variantsByProduct.get(variant.product_id).push(variant);
+    }
+
+    const groups = new Map();
+    for (const product of productList) {
+      const key = colorwayKey(product.name, product.brand, product.color);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(product);
+    }
+
+    let mergedProducts = 0;
+    let removedProducts = 0;
+    let removedVariants = 0;
+    const holds = await loadHolds(client);
+
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const canonical = group.find((p) => referencedProducts.has(p.id)) ?? group[0];
+      const duplicates = group.filter((p) => p.id !== canonical.id);
+      const duplicateIds = new Set(duplicates.map((p) => p.id));
+
+      // Fill blanks on the kept colorway from the duplicates (photos, cost, …).
+      const patch = {};
+      for (const field of MERGE_FIELDS) {
+        if (!isBlank(canonical[field])) continue;
+        const donor = duplicates.find((p) => !isBlank(p[field]));
+        if (donor) patch[field] = donor[field];
+      }
+      if (Object.keys(patch).length > 0) await client.entities.Product.update(canonical.id, patch);
+
+      // Sizes already on the kept colorway, by normalized size.
+      const keptSizes = new Map();
+      for (const variant of variantsByProduct.get(canonical.id) ?? []) {
+        const sizeKey = norm(variant.size);
+        if (!keptSizes.has(sizeKey)) keptSizes.set(sizeKey, variant);
+      }
+
+      const variantMap = new Map(); // removed variant id -> kept variant id
+      const pendingDeletes = [];
+      for (const dup of duplicates) {
+        for (const variant of variantsByProduct.get(dup.id) ?? []) {
+          const sizeKey = norm(variant.size);
+          let kept = keptSizes.get(sizeKey);
+          if (!kept) {
+            kept = await client.entities.ProductVariant.update(variant.id, { product_id: canonical.id });
+            keptSizes.set(sizeKey, kept);
+            continue;
+          }
+          // Same size twice: keep one size row and the higher quantity.
+          let keeper = kept;
+          let other = variant;
+          if (!referencedVariants.has(kept.id) && referencedVariants.has(variant.id)) {
+            keeper = variant;
+            other = kept;
+          }
+          const quantity = Math.max(Number(kept.quantity) || 0, Number(variant.quantity) || 0);
+          const sold = (Number(kept.sold) || 0) + (Number(variant.sold) || 0);
+          const sizePatch = { product_id: canonical.id, quantity, sold };
+          if (!keeper.sku && other.sku) sizePatch.sku = other.sku;
+          const saved = await client.entities.ProductVariant.update(keeper.id, sizePatch);
+          keptSizes.set(sizeKey, saved);
+          variantMap.set(other.id, saved.id);
+          pendingDeletes.push(other.id);
+        }
+      }
+      // Any other same-size repeats that were already on the kept colorway.
+      for (const variant of variantsByProduct.get(canonical.id) ?? []) {
+        const kept = keptSizes.get(norm(variant.size));
+        if (kept && kept.id !== variant.id && !variantMap.has(variant.id)) {
+          const quantity = Math.max(Number(kept.quantity) || 0, Number(variant.quantity) || 0);
+          const sold = (Number(kept.sold) || 0) + (Number(variant.sold) || 0);
+          keptSizes.set(norm(variant.size), await client.entities.ProductVariant.update(kept.id, { quantity, sold }));
+          variantMap.set(variant.id, kept.id);
+          pendingDeletes.push(variant.id);
+        }
+      }
+
+      const productMap = new Map([...duplicateIds].map((id) => [id, canonical.id]));
+      const remap = (productId, variantId) => ({
+        product_id: productMap.get(productId) ?? productId,
+        variant_id: variantMap.get(variantId) ?? variantId,
+      });
+
+      for (const sale of saleList) {
+        if (duplicateIds.has(sale.product_id) || variantMap.has(sale.variant_id)) {
+          await client.entities.Sale.update(sale.id, remap(sale.product_id, sale.variant_id));
+        }
+      }
+      for (const restock of restockList) {
+        if (duplicateIds.has(restock.product_id) || variantMap.has(restock.variant_id)) {
+          await client.entities.Restock.update(restock.id, remap(restock.product_id, restock.variant_id));
+        }
+      }
+      for (const meetup of meetupList) {
+        const items = meetup.items ?? [];
+        if (!items.some((item) => duplicateIds.has(item.product_id) || variantMap.has(item.variant_id))) continue;
+        await client.entities.Meetup.update(meetup.id, {
+          items: items.map((item) => ({ ...item, ...remap(item.product_id, item.variant_id) })),
+        });
+      }
+
+      for (const id of pendingDeletes) await client.entities.ProductVariant.delete(id);
+      for (const id of duplicateIds) await client.entities.Product.delete(id);
+      await recomputeProduct(client, canonical.id, holds);
+
+      mergedProducts += 1;
+      removedProducts += duplicateIds.size;
+      removedVariants += pendingDeletes.length;
+    }
+
+    const totalColorways = productList.length - removedProducts;
+    if (removedProducts > 0 || removedVariants > 0) {
+      await logActivity(
+        client,
+        context.user,
+        "Duplicate colorways merged",
+        "Product",
+        "",
+        `${mergedProducts} colorways merged · ${removedProducts} duplicate colorways removed · ${removedVariants} duplicate sizes removed · ${totalColorways} colorways now`,
+      );
+    }
+    return { mergedProducts, removedProducts, removedVariants, totalColorways };
   });
 
 export const getReports = createServerFn({ method: "POST" })
@@ -1188,8 +1422,8 @@ export const getRestockNeeds = createServerFn({ method: "GET" })
     const since = addDaysISO(todayISO(), -30);
     const [sales, products, variants, meetups] = await Promise.all([
       client.entities.Sale.filter({ status: "completed", sale_date: { $gte: since } }, { limit: 2000 }),
-      client.entities.Product.list({ limit: 500 }),
-      client.entities.ProductVariant.list({ limit: 5000 }),
+      client.entities.Product.list({ limit: 5000 }),
+      client.entities.ProductVariant.list({ limit: 20000 }),
       client.entities.Meetup.filter({ status: { $in: HOLDS_STOCK } }, { limit: 1000 }),
     ]);
 

@@ -10,8 +10,8 @@ export const getInventoryData = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     const client = svc;
     const [products, variants, settings, meetups] = await Promise.all([
-      client.entities.Product.list({ sort: "-created_date", limit: 500 }),
-      client.entities.ProductVariant.list({ limit: 5000 }),
+      client.entities.Product.list({ sort: "-created_date", limit: 5000 }),
+      client.entities.ProductVariant.list({ limit: 20000 }),
       client.entities.Settings.list({ sort: "-created_date", limit: 1 }),
       client.entities.Meetup.filter({ status: { $in: HOLDS_STOCK } }, { limit: 1000 }),
     ]);

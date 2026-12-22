@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Download, FileSpreadsheet, Loader2 } from "lucide-react";
+import { CheckCircle2, Download, FileSpreadsheet, Loader2, Merge } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -8,8 +8,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useAccess } from "@/lib/access";
 import { downloadCsv, parseCsv } from "@/lib/db";
-import { importInventory } from "@/lib/server-fns";
+import { importInventory, mergeDuplicateColorways } from "@/lib/server-fns";
 import { markStale } from "@/lib/sync";
 
 const TEMPLATE = [
@@ -44,6 +45,32 @@ export default function ImportDialog({ open, onOpenChange }) {
   const [error, setError] = useState("");
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState(null);
+  const { profile } = useAccess();
+  const [merging, setMerging] = useState(false);
+  const [mergeResult, setMergeResult] = useState("");
+  const [mergeError, setMergeError] = useState("");
+
+  const runMerge = async () => {
+    setMerging(true);
+    setMergeError("");
+    setMergeResult("");
+    try {
+      const res = await mergeDuplicateColorways();
+      setMergeResult(
+        res.removedProducts > 0 || res.removedVariants > 0
+          ? `Merged ${res.mergedProducts} colorway${res.mergedProducts === 1 ? "" : "s"}: removed ${res.removedProducts} duplicate colorways and ${res.removedVariants} duplicate sizes. You now have ${res.totalColorways} colorways.`
+          : `No duplicate colorways found. You have ${res.totalColorways} colorways.`,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["inventory"] }),
+        markStale(queryClient, ["dashboard"]),
+      ]);
+    } catch (err) {
+      setMergeError(err?.message || "Merge failed. Nothing was changed.");
+    } finally {
+      setMerging(false);
+    }
+  };
 
   const reset = () => {
     setRows(null);
@@ -136,7 +163,7 @@ export default function ImportDialog({ open, onOpenChange }) {
         visibility: row.visibility,
       }));
       const res = await importInventory({ data: { rows: payload } });
-      setResult({ created: res.created, skipped: invalid.length });
+      setResult({ ...res, skipped: invalid.length });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["inventory"] }),
         markStale(queryClient, ["dashboard"]),
@@ -167,7 +194,13 @@ export default function ImportDialog({ open, onOpenChange }) {
             <div className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-emerald-50 text-emerald-600">
               <CheckCircle2 className="h-7 w-7" />
             </div>
-            <p className="mt-4 text-lg font-bold">{result.created} products imported</p>
+            <p className="mt-4 text-lg font-bold">{result.created} rows imported</p>
+            {result.productsCreated !== undefined && (
+              <p className="mt-1 text-sm text-muted-foreground">
+                {result.productsCreated} new colorway{result.productsCreated === 1 ? "" : "s"} · {result.variantsCreated} size{result.variantsCreated === 1 ? "" : "s"} added
+                {result.updated > 0 ? ` · ${result.updated} existing size${result.updated === 1 ? "" : "s"} updated` : ""}
+              </p>
+            )}
             {result.skipped > 0 && <p className="mt-1 text-sm text-muted-foreground">{result.skipped} rows were skipped because of errors.</p>}
             <button type="button" onClick={() => onOpenChange(false)} className="mt-6 h-11 w-full rounded-full bg-primary text-sm font-semibold text-primary-foreground">
               Done
@@ -191,6 +224,10 @@ export default function ImportDialog({ open, onOpenChange }) {
                 </div>
               </div>
             </div>
+
+            {!rows && profile?.isOwner && (
+              <MergeSection merging={merging} mergeResult={mergeResult} mergeError={mergeError} onMerge={runMerge} />
+            )}
 
             <div>
               <input
@@ -256,6 +293,10 @@ export default function ImportDialog({ open, onOpenChange }) {
                   </table>
                 </div>
 
+                {profile?.isOwner && (
+                  <MergeSection merging={merging} mergeResult={mergeResult} mergeError={mergeError} onMerge={runMerge} />
+                )}
+
                 {missingRequired.length > 0 && (
                   <p className="text-xs font-medium text-red-600">Map these columns to continue: {missingRequired.join(", ")}.</p>
                 )}
@@ -280,5 +321,31 @@ export default function ImportDialog({ open, onOpenChange }) {
         )}
       </DialogContent>
     </Dialog>
+  );
+}
+function MergeSection({ merging, mergeResult, mergeError, onMerge }) {
+  return (
+    <div className="rounded-2xl border border-border bg-muted/40 p-4">
+      <div className="flex items-start gap-3">
+        <Merge className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
+        <div className="flex-1">
+          <p className="text-sm font-semibold">Already imported and seeing too many colorways?</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Groups size rows that were split into separate colorways back into one colorway, and removes duplicate size imports without doubling stock.
+          </p>
+          <button
+            type="button"
+            disabled={merging}
+            onClick={onMerge}
+            className="mt-2.5 inline-flex h-9 items-center gap-2 rounded-full border border-border bg-white px-4 text-xs font-semibold disabled:opacity-50"
+          >
+            {merging && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {merging ? "Merging…" : "Merge duplicate colorways"}
+          </button>
+          {mergeResult && <p className="mt-2 text-xs font-medium text-emerald-700">{mergeResult}</p>}
+          {mergeError && <p className="mt-2 text-xs font-medium text-red-700">{mergeError}</p>}
+        </div>
+      </div>
+    </div>
   );
 }

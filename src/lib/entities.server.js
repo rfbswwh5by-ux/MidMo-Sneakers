@@ -105,7 +105,7 @@ function orderBy(sort) {
 
 function limitOf(options) {
   const n = Number(options?.limit);
-  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 5000) : 500;
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 20000) : 500;
 }
 
 function notFound(entity, id) {
