@@ -1,11 +1,13 @@
-import { useNavigate } from "@tanstack/react-router";
-import { useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ChevronDown, Loader2, Trash2 } from "lucide-react";
+import BarcodeScanButton, { findBySku } from "@/components/mgmt/BarcodeScanButton";
 import ConfirmDialog from "@/components/mgmt/ConfirmDialog";
 import ProductMoreDetails from "@/components/mgmt/ProductMoreDetails";
 import SizeGrid from "@/components/mgmt/SizeGrid";
+import { fetchInventory } from "@/lib/db";
 import { uploadProductImage } from "@/lib/upload-fns";
 import { saveProduct, deleteProduct } from "@/lib/server-fns";
 import { friendlyError, markStale } from "@/lib/sync";
@@ -127,6 +129,34 @@ export default function ProductForm({ product, variants: initialVariants = [], c
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // Last barcode scanned into the SKU field.
+  const [scannedSku, setScannedSku] = useState("");
+  const skuInputRef = useRef(null);
+  const { data: inventory } = useQuery({ queryKey: ["inventory"], queryFn: fetchInventory, });
+
+  const onScanSku = (code) => {
+    const value = String(code ?? "").trim();
+    if (!value) return;
+    setForm((f) => ({ ...f, sku: value }));
+    setScannedSku(value);
+    requestAnimationFrame(() => skuInputRef.current?.scrollIntoView({ block: "center", behavior: "smooth" }));
+  };
+
+  // If the scanned SKU already belongs to an item, point to it so stock can be
+  // added there instead of creating a duplicate.
+  const skuNow = String(form.sku ?? "").trim().toLowerCase();
+  const scanActive = Boolean(scannedSku && inventory && skuNow === scannedSku.toLowerCase());
+  const scanMatch = useMemo(
+    () => {
+      if (!scanActive) return null;
+      const hit = findBySku(scannedSku, inventory.products ?? [], inventory.variants ?? []);
+      // When editing, the item's own SKU isn't a duplicate.
+      if (hit && product && hit.product.id === product.id) return null;
+      return hit;
+    },
+    [scanActive, scannedSku, inventory, product],
+  );
+  const scanIsNew = scanActive && !scanMatch && !product;
 
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
 
@@ -218,6 +248,7 @@ export default function ProductForm({ product, variants: initialVariants = [], c
         setForm({ ...BLANK, category: form.category, brand: form.brand });
         setRows([]);
         setSameAs("");
+        setScannedSku("");
         setMoreOpen(false);
         setNotice("Saved. Add the next one.");
         setSaving(false);
@@ -275,6 +306,60 @@ export default function ProductForm({ product, variants: initialVariants = [], c
       }}
       className="space-y-4 pb-4"
     >
+      {/* Shown first so the Scan barcode button is visible without scrolling, even on small phones. */}
+      <section className="rounded-2xl border border-border bg-white p-4 sm:p-5" data-testid="sku-scan-section">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold">SKU / barcode</h2>
+            <span className="text-[11px] font-semibold text-muted-foreground">Optional</span>
+          </div>
+          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+            Scan the barcode on the box label, or type the SKU.
+          </p>
+          <div className="mt-2.5 flex items-stretch gap-2">
+            <input
+              ref={skuInputRef}
+              value={form.sku}
+              onChange={set("sku")}
+              aria-label="SKU"
+              data-testid="product-sku"
+              autoCapitalize="off"
+              autoCorrect="off"
+              placeholder="SKU"
+              className={inputClass + " min-w-0 flex-1"}
+            />
+            <BarcodeScanButton
+              mode="fill"
+              onScanCode={onScanSku}
+              label="Scan barcode"
+              testId="sku-scan-open"
+              className="h-11 shrink-0 rounded-xl border-primary/30 bg-primary/5 px-3 text-xs font-bold text-primary"
+            />
+          </div>
+          {scanMatch && (
+            <div className="mt-2.5 rounded-xl bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900" data-testid="sku-scan-match">
+              <p className="break-words font-semibold">
+                This barcode is already in your inventory:{" "}
+                {[scanMatch.product.name, scanMatch.product.color].filter(Boolean).join(" \u00b7 ")}
+                {scanMatch.variant?.size ? " (size " + scanMatch.variant.size + ")" : ""}
+              </p>
+              <p className="mt-0.5">To add stock to it instead of making a duplicate, open it and add the sizes that arrived.</p>
+              <Link
+                to="/inventory/style"
+                search={{ id: scanMatch.product.id }}
+                data-testid="sku-scan-open-existing"
+                className="mt-2 inline-flex h-10 items-center rounded-full bg-primary px-4 text-xs font-bold text-primary-foreground"
+              >
+                Open &amp; restock existing item
+              </Link>
+            </div>
+          )}
+          {scanIsNew && (
+            <p className="mt-2.5 break-words rounded-xl bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800" data-testid="sku-scan-new">
+              Scanned SKU {scannedSku}. It's new, so finish entering the style, color and sizes below.
+            </p>
+          )}
+        </section>
+
       {!product && styles.length > 0 && (
         <section className="rounded-2xl border border-border bg-white p-4 sm:p-5" data-testid="same-style-section">
           <button

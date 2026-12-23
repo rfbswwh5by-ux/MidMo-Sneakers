@@ -100,9 +100,10 @@ export default function RestockView() {
           className="h-11 w-full rounded-xl border border-border bg-white pl-11 pr-4 text-[16px] sm:text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/15"
         />
       </div>
-      <div className="mt-2 flex justify-end">
+      <div className="mt-2">
         <BarcodeScanButton
-          label="Scan barcode / SKU"
+          label="Scan barcode"
+          className="h-11 w-full justify-center rounded-xl border-primary/30 bg-primary/5 text-sm font-bold text-primary"
           onMatch={(hit) => {
             setOpenId(hit.product.id);
             setTerm(hit.variant?.sku || hit.product.sku || hit.product.name);

@@ -74,7 +74,21 @@ function stopStream(stream) {
 // feed) or a photo of the label, or type it in. Opens the matching style in
 // Manage style, or hands the code back to the page (Receive delivery) so it can
 // filter to that item.
-export default function BarcodeScanButton({ onMatch, label = "Scan", className, iconOnly = false }) {
+// mode="fill": used while adding inventory. Any scanned (or typed) code is handed
+// back through onScanCode(code) so the page can put it in its SKU field, even
+// when no item has that SKU yet. The default mode keeps the original
+// "find the item" behavior used on Inventory and Receive delivery.
+export default function BarcodeScanButton({
+  onMatch,
+  onScanCode,
+  mode = "find",
+  label = "Scan",
+  className,
+  iconOnly = false,
+  testId = "scan-open",
+  buttonProps = {},
+}) {
+  const fillMode = mode === "fill";
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const { data } = useQuery({ queryKey: ["inventory"], queryFn: fetchInventory, enabled: open });
@@ -160,6 +174,17 @@ export default function BarcodeScanButton({ onMatch, label = "Scan", className, 
   const lookup = (raw) => {
     const value = String(raw ?? "").trim();
     if (!value) return;
+    if (fillMode) {
+      stopCamera();
+      pendingRef.current = "";
+      setOpen(false);
+      setCode("");
+      setMiss("");
+      setMessage("");
+      setShowRetry(false);
+      onScanCode?.(value);
+      return;
+    }
     const inv = dataRef.current;
     if (!inv) {
       // Inventory is still loading; finish the lookup as soon as it arrives.
@@ -365,7 +390,8 @@ export default function BarcodeScanButton({ onMatch, label = "Scan", className, 
         type="button"
         onClick={openDialog}
         aria-label="Scan barcode or SKU"
-        data-testid="scan-open"
+        data-testid={testId}
+        {...buttonProps}
         className={cn(
           iconOnly
             ? "grid h-10 w-10 place-items-center rounded-full border border-border bg-white"
@@ -457,13 +483,9 @@ export default function BarcodeScanButton({ onMatch, label = "Scan", className, 
               <ImagePlus className="h-4 w-4" /> {photoBusy ? "Reading photo…" : "Or take a photo of the barcode"}
             </button>
 
-            <form
-              className="mt-3 flex gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                lookup(code);
-              }}
-            >
+            {/* A div, not a <form>: on Add/Edit product the scanner sits inside the
+                product form, and nested forms are invalid HTML. */}
+            <div className="mt-3 flex gap-2">
               <input
                 value={code}
                 onChange={(e) => {
@@ -475,12 +497,20 @@ export default function BarcodeScanButton({ onMatch, label = "Scan", className, 
                 data-testid="scan-input"
                 autoCapitalize="off"
                 autoCorrect="off"
+                enterKeyHint="search"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    lookup(code);
+                  }
+                }}
                 className="h-11 min-w-0 flex-1 rounded-xl border border-border bg-white px-3.5 text-[16px] outline-none focus:border-primary"
               />
-              <button type="submit" data-testid="scan-find" className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-primary px-4 text-sm font-bold text-primary-foreground">
-                <Search className="h-4 w-4" /> Find
+              <button type="button" onClick={() => lookup(code)} data-testid="scan-find" className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-primary px-4 text-sm font-bold text-primary-foreground">
+                <Search className="h-4 w-4" /> {fillMode ? "Use" : "Find"}
               </button>
-            </form>
+            </div>
 
             {message && (
               <div className="mt-3 rounded-xl bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-800" data-testid="scan-message">

@@ -38,6 +38,7 @@ const SECTIONS = [
       "Target per size: on Manage style, set \"Target\" for a size (like \"keep 2\"). The Order list sheet then fills in how many to order.",
       "Bulk select (Owner): tap Select, tick items, then use the bar at the bottom to delete several at once.",
       "Scan: tap Scan to use the camera or type a SKU and jump straight to that item.",
+      "Scan while adding: on Add product (a new style or a new color of an existing style), tap Scan barcode next to SKU. The scanned code fills in the SKU. If that barcode is already in your inventory, you'll see which item it is and can tap Open & restock existing item instead of adding a duplicate.",
       "Missing price: tap the Missing price filter, then Price missing to go through unpriced items one by one. Press Enter to save and go to the next.",
     ],
     owner: ["Recently deleted (Owner only): deleted items wait 7 days in Settings → Recently deleted. Tap Restore to bring one back."],
@@ -47,7 +48,7 @@ const SECTIONS = [
     title: "4. Receiving deliveries",
     steps: [
       "Open Receive delivery (under More on phones).",
-      "Search or scan for the item, tap it to open its sizes.",
+      "Search, or tap Scan barcode and point the camera (or take a photo of the label). The scanned item opens so you can add stock right away.",
       "Type how many of each size arrived, or use + / −.",
       "Tap Save delivery once for the whole box.",
       "Made a mistake? Use Undo on the message that pops up.",
