@@ -189,11 +189,16 @@ export default function MgmtShell({ children }) {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl px-3.5 pb-28 pt-4 sm:px-6 sm:pt-5 lg:pb-12 lg:pt-8">{children}</main>
+        <main className="mx-auto w-full max-w-6xl px-3.5 pb-36 pt-4 sm:px-6 sm:pt-5 lg:pb-12 lg:pt-8">{children}</main>
       </div>
 
-      {/* Floating quick-action button (phones and tablets; hidden on form pages with sticky save bars) */}
-      {!(location.pathname === "/restock" || (location.pathname.startsWith("/inventory/") && !location.pathname.startsWith("/inventory/style"))) && (
+      {/* Floating quick-action button (phones and tablets; hidden on form, settings, and guide pages) */}
+      {!(
+        location.pathname === "/restock" ||
+        location.pathname === "/settings" ||
+        location.pathname === "/guide" ||
+        (location.pathname.startsWith("/inventory/") && !location.pathname.startsWith("/inventory/style"))
+      ) && (
       <button
         type="button"
         onClick={() => setQuickOpen(true)}

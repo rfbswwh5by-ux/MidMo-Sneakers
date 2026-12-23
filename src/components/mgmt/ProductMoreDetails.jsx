@@ -55,16 +55,10 @@ export default function ProductMoreDetails({ form, set, setForm, upload, uploadi
         </label>
       </div>
 
-      <div className="grid gap-3.5 sm:grid-cols-2">
-        <label className="block">
-          <span className="mb-1.5 block text-xs font-semibold">SKU</span>
-          <input value={form.sku} onChange={set("sku")} className={inputClass} placeholder="Optional" />
-        </label>
-        <label className="block">
-          <span className="mb-1.5 block text-xs font-semibold">Supplier</span>
-          <input value={form.supplier} onChange={set("supplier")} className={inputClass} placeholder="Optional" />
-        </label>
-      </div>
+      <label className="block">
+        <span className="mb-1.5 block text-xs font-semibold">Supplier</span>
+        <input value={form.supplier} onChange={set("supplier")} className={inputClass} placeholder="Optional" />
+      </label>
 
       <label className="block">
         <span className="mb-1.5 block text-xs font-semibold">Description</span>

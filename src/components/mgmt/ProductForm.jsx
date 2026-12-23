@@ -290,7 +290,6 @@ export default function ProductForm({ product, variants: initialVariants = [], c
   const optionalFilled = Boolean(
     form.model ||
       form.condition ||
-      form.sku ||
       form.description ||
       form.supplier ||
       form.internal_notes ||
@@ -470,7 +469,7 @@ export default function ProductForm({ product, variants: initialVariants = [], c
           <span>
             <span className="block text-sm font-bold">More details</span>
             <span className="text-[11px] text-muted-foreground">
-              Photos, condition, SKU, description{optionalFilled ? " · filled in" : ""}
+              Photos, condition, supplier, description{optionalFilled ? " · filled in" : ""}
             </span>
           </span>
           <ChevronDown className={cn("h-4 w-4 shrink-0 text-muted-foreground transition-transform", moreOpen && "rotate-180")} />

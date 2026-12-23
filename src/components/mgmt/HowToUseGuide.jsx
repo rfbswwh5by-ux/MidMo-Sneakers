@@ -114,11 +114,10 @@ const SECTIONS = [
     title: "10. Settings, security & sharing",
     steps: [
       "The app always asks for the password when it's closed and reopened.",
-      "Change your own password in Settings.",
     ],
     owner: [
       "Owner only: choose how fast it locks when you switch apps (15 sec, 1 min, 5 min, or only when closed).",
-      "Owner only: add or remove a helper (Partner), or transfer ownership.",
+      "Owner only: change passwords, add or remove a helper (Partner), or transfer ownership.",
       "Owner only: download backups anytime.",
     ],
   },
@@ -174,7 +173,7 @@ export default function HowToUseGuide() {
 
       {!isOwner && (
         <p className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900" data-testid="guide-partner-banner">
-          Partner view: you can see everything you need for stock, prep, meetups and sales. Sections marked \"Owner only\" are locked for Partners.
+          Partner view: you can see everything you need for stock, prep, meetups and sales. Sections marked "Owner only" are locked for Partners.
         </p>
       )}
 
